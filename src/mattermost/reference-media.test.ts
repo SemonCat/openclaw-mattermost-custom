@@ -133,7 +133,12 @@ describe("lazy authorized referenced attachment content", () => {
     // The host's finalizer still supplies compatibility fields from canonical facts.
     expect(context.MediaPaths).toEqual([path.join(fixture.dir, F(1))]);
     expect(context.media).toHaveLength(1);
-    expect(context.BodyForAgent).toContain("[existing attachment metadata]");
+    expect(context.BodyForAgent).toBe("analyze this file");
+    expect(context.ChannelStructuredContext).toContainEqual({
+      label: "Mattermost thread context",
+      source: "mattermost",
+      payload: "[existing attachment metadata]",
+    });
     expect(context.CommandBody).toBe("analyze this file");
     expect(context.MessageThreadId).toBe(R);
     expect((await stat(context.media[0].path)).size).toBe(4);

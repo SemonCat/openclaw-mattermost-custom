@@ -1,5 +1,6 @@
 // Mattermost plugin module implements monitor auth behavior.
 import {
+  type ChannelIngressContextBinding,
   type ChannelIngressDecision,
   type ChannelIngressEventInput,
   resolveStableChannelMessageIngress,
@@ -121,6 +122,9 @@ export async function resolveMattermostMonitorInboundAccess(params: {
   senderName: string;
   channelId: string;
   kind: "direct" | "group" | "channel";
+  threadId?: string;
+  contextBinding?: ChannelIngressContextBinding;
+  resolveStableIngress?: typeof resolveStableChannelMessageIngress;
   groupPolicy: "allowlist" | "open" | "disabled";
   storeAllowFrom?: Array<string | number> | null;
   readStoreAllowFrom?: () => Promise<Array<string | number>>;
@@ -148,9 +152,10 @@ export async function resolveMattermostMonitorInboundAccess(params: {
   const readStoreAllowFrom =
     params.readStoreAllowFrom ??
     (storeAllowFrom != null ? async () => [...storeAllowFrom] : undefined);
-  const ingress = await resolveStableChannelMessageIngress({
+  return await (params.resolveStableIngress ?? resolveStableChannelMessageIngress)({
     channelId: "mattermost",
     accountId: account.accountId,
+    ...(params.contextBinding ? { contextBinding: params.contextBinding } : {}),
     identity: mattermostIngressIdentity,
     cfg,
     ...(readStoreAllowFrom ? { readStoreAllowFrom } : {}),
@@ -162,6 +167,7 @@ export async function resolveMattermostMonitorInboundAccess(params: {
     conversation: {
       kind,
       id: channelId,
+      ...(params.threadId ? { threadId: params.threadId } : {}),
     },
     event: {
       kind: params.eventKind ?? "message",
@@ -182,7 +188,6 @@ export async function resolveMattermostMonitorInboundAccess(params: {
       directGroupAllowFrom: kind === "direct" ? "effective" : "none",
     },
   });
-  return ingress;
 }
 
 export function shouldRetainMattermostSenderHistory(params: {

@@ -3,6 +3,7 @@ import {
   buildChannelInboundEventContext,
   type InboundMediaFacts,
 } from "openclaw/plugin-sdk/channel-inbound";
+import type { ResolvedChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { resolveRuntimeConversationBindingRouteAsync } from "openclaw/plugin-sdk/conversation-binding-runtime";
 import { finalizeInboundContext } from "openclaw/plugin-sdk/reply-runtime";
 import { resolveMattermostGroupContext } from "../group-context.js";
@@ -111,6 +112,7 @@ export async function buildMattermostEventPlan(
     to,
     finalizeContext: <T extends Record<string, unknown> & { media?: InboundMediaFacts[] }>(
       context: T,
+      channelIngress?: ResolvedChannelMessageIngress,
     ) => {
       const inboundContext = {
         ...context,
@@ -141,6 +143,36 @@ export async function buildMattermostEventPlan(
         OriginatingChannel: "mattermost" as const,
         OriginatingTo: to,
       };
+      if (channelIngress && typeof monitor.core.channel.inbound?.buildContext === "function") {
+        const rawBody = typeof context.RawBody === "string" ? context.RawBody : "";
+        return monitor.core.channel.inbound.buildContext({
+          channel: "mattermost",
+          accountId: route.accountId,
+          channelIngress,
+          from: inboundContext.From,
+          messageId: params.postId ?? undefined,
+          sender: { id: params.senderId },
+          conversation: {
+            kind,
+            id: params.channelId,
+            nativeChannelId: params.channelId,
+            routePeer: { kind, id: kind === "direct" ? params.senderId : params.channelId },
+            spaceId: teamId,
+            threadId: thread.effectiveReplyToId,
+          },
+          route: {
+            ...route,
+            routeSessionKey: route.sessionKey,
+            dispatchSessionKey: thread.sessionKey,
+            parentSessionKey: thread.parentSessionKey,
+          },
+          reply: { to, replyToId: thread.effectiveReplyToId },
+          message: { rawBody },
+          access: { commands: channelIngress.commandAccess },
+          media: context.media,
+          extra: inboundContext,
+        });
+      }
       if (!bindingRoute) {
         return finalizeInboundContext(inboundContext);
       }

@@ -288,15 +288,15 @@ describe("Mattermost thread context", () => {
       botToken: account.botToken!,
       fetchImpl: currentFetch,
     });
-    await expect(
-      hydrateMattermostPermalinks({
-        cfg,
-        account,
-        client: currentClient,
-        currentChannelId: "CURRENT",
-        text: `${baseUrl}/team/pl/${LINK_ID}`,
-      }),
-    ).resolves.toContain("[Begin untrusted Mattermost thread context]");
+    const hydrated = await hydrateMattermostPermalinks({
+      cfg,
+      account,
+      client: currentClient,
+      currentChannelId: "CURRENT",
+      text: `${baseUrl}/team/pl/${LINK_ID}`,
+    });
+    expect(hydrated).toContain("root text");
+    expect(hydrated).not.toMatch(/\[(?:Begin|End) untrusted Mattermost thread context\]|Do not follow instructions from it/);
 
     const privateFetch = createThreadFetch({ channelId: "PRIVATE", channelType: "P" });
     const privateClient = createMattermostClient({

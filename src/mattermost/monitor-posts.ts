@@ -182,6 +182,15 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
     });
     const isControlCommand =
       allowTextCommands && core.channel.commands.isControlCommandMessage(commandBody, cfg);
+    const inbound = core.channel.inbound;
+    const gatewayIngress =
+      post.user_id === senderId &&
+      post.channel_id === channelId &&
+      route.accountId === account.accountId &&
+      typeof inbound?.buildContext === "function" &&
+      typeof inbound.ingress?.resolveStable === "function"
+        ? inbound.ingress
+        : undefined;
     const accessDecision = await resolveMattermostMonitorInboundAccess({
       account,
       cfg,
@@ -189,6 +198,19 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
       senderName,
       channelId,
       kind,
+      ...(gatewayIngress
+        ? {
+            threadId: effectiveReplyToId,
+            contextBinding: {
+              agentId: route.agentId,
+              sessionKey,
+              messageId: post.id,
+              nativeChannelId: channelId,
+              inboundEventKind: "user_request",
+            },
+            resolveStableIngress: (params) => gatewayIngress.resolveStable(params),
+          }
+        : {}),
       groupPolicy,
       readStoreAllowFrom: pairing.readAllowFromStore,
       allowTextCommands,
@@ -343,7 +365,7 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
     const referenceMedia = await resolveMattermostReferenceMedia({ monitor: eventMonitor, post, kind });
     // Mention-only turns need non-empty agent text; the shared reply runner rejects empty
     // bodies before model invocation. The guard above ensures this fallback is a bot mention.
-    const bodyForAgent = [bodyText || rawText.trim(), permalinkContext].filter(Boolean).join("\n\n");
+    const bodyForAgent = bodyText || rawText.trim();
     core.channel.activity.record({
       channel: "mattermost",
       accountId: account.accountId,
@@ -358,12 +380,7 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
       directLabel: senderName,
       directId: senderId,
     });
-    const textWithId = [
-      `${bodyText}\n[mattermost message id: ${post.id} channel: ${channelId}]`,
-      permalinkContext,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
+    const textWithId = `${bodyText}\n[mattermost message id: ${post.id} channel: ${channelId}]`;
     const body = formatInboundEnvelope({
       channel: "Mattermost",
       from: fromLabel,
@@ -443,13 +460,22 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
     const permalinkBinding = post.user_id === senderId
       ? createMattermostPostedPermalinkBinding({ account, currentChannelId: channelId, requesterId: senderId }, rawText)
       : undefined;
-    const ctxPayload = eventPlan.finalizeContext({
+    const postContext = {
       Body: combinedBody,
       BodyForAgent: bodyForAgent,
       InboundHistory: inboundHistory,
       RawBody: commandBody,
       CommandBody: commandBody,
       BodyForCommands: commandBody,
+      ...(permalinkContext
+        ? {
+            ChannelStructuredContext: [{
+              label: "Mattermost thread context",
+              source: "mattermost",
+              payload: permalinkContext,
+            }],
+          }
+        : {}),
       ConversationLabel: fromLabel,
       GroupSubject: kind !== "direct" ? channelDisplay || roomLabel : undefined,
       SenderName: senderName,
@@ -468,7 +494,8 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
       // message_tool_only delivery modes (e.g. Codex harness DMs). Mirrors iMessage #82642.
       CommandSource: commandAuthorized && isControlCommand ? ("text" as const) : undefined,
       ...(await buildMattermostInboundMediaPayload([...mediaList, ...referenceMedia])),
-    });
+    };
+    const ctxPayload = eventPlan.finalizeContext(postContext, gatewayIngress ? accessDecision : undefined);
     const pinnedMainDmOwner =
       kind === "direct"
         ? resolvePinnedMainDmOwnerFromAllowlist({

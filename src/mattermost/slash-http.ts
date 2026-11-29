@@ -19,6 +19,7 @@ import { isPrivateNetworkOptInEnabled } from "openclaw/plugin-sdk/ssrf-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { resolveMattermostGroupContext } from "../group-context.js";
 import {
+  resolveMattermostAccount,
   resolveMattermostReplyToMode,
   type ResolvedMattermostAccount,
 } from "../mattermost/accounts.js";
@@ -45,6 +46,7 @@ import {
   authorizeMattermostCommandInvocation,
   MATTERMOST_PAIRING_QUEUE_FULL_TEXT,
   normalizeMattermostAllowList,
+  resolveMattermostMonitorInboundAccess,
 } from "./monitor-auth.js";
 import { resolveMattermostThreadSessionContext } from "./monitor-context.js";
 import { buildMattermostEventPlan } from "./monitor-event-plan.js";
@@ -991,6 +993,14 @@ async function handleSlashCommandAsync(params: {
   // MessageSid/Timestamp are captured once below so both attempts stay the same invocation.
   const invocationSid = fork?.invocationId ?? triggerId ?? `slash-${Date.now()}`;
   const invocationTimestamp = Date.now();
+  const inbound = core.channel.inbound;
+  const gatewayIngress =
+    commandAuthorized &&
+    triggerId?.trim() &&
+    typeof inbound?.buildContext === "function" &&
+    typeof inbound.ingress?.resolveStable === "function"
+      ? inbound.ingress
+      : undefined;
 
   const resolveDispatchAttempt = async () => {
     const attemptCfg = getMattermostRuntime().config.current() as OpenClawConfig;
@@ -1044,6 +1054,53 @@ async function handleSlashCommandAsync(params: {
       replyToMode: resolveMattermostReplyToMode(account, kind),
       threadRootId: rootId,
     });
+    let access: Awaited<ReturnType<typeof resolveMattermostMonitorInboundAccess>> | undefined;
+    if (gatewayIngress) {
+      const attemptAccount = resolveMattermostAccount({
+        cfg: attemptCfg,
+        accountId: account.accountId,
+      });
+      if (!attemptAccount.enabled || attemptRoute.accountId !== attemptAccount.accountId) {
+        log?.("mattermost: drop slash dispatch after account authorization changed");
+        return;
+      }
+      access = await resolveMattermostMonitorInboundAccess({
+        account: attemptAccount,
+        cfg: attemptCfg,
+        senderId,
+        senderName,
+        channelId,
+        kind,
+        threadId: attemptThread.effectiveReplyToId,
+        groupPolicy:
+          attemptAccount.config.groupPolicy ?? attemptCfg.channels?.defaults?.groupPolicy ?? "allowlist",
+        readStoreAllowFrom: () => core.channel.pairing
+          .readAllowFromStore({
+            channel: "mattermost",
+            accountId: attemptRoute.accountId,
+          }).catch(() => []),
+        allowTextCommands: core.channel.commands.shouldHandleTextCommands({
+          cfg: attemptCfg,
+          surface: "mattermost",
+          ...(fork ? { commandSource: "native" as const } : {}),
+        }),
+        hasControlCommand: core.channel.text.hasControlCommand(commandText, attemptCfg),
+        eventKind: "native-command",
+        mayPair: false,
+        contextBinding: {
+          agentId: attemptRoute.agentId,
+          sessionKey: attemptThread.sessionKey,
+          messageId: invocationSid,
+          nativeChannelId: channelId,
+          inboundEventKind: "user_request",
+        },
+        resolveStableIngress: (params) => gatewayIngress.resolveStable(params),
+      });
+      if (access.ingress.decision !== "allow") {
+        log?.("mattermost: drop slash dispatch after sender authorization changed");
+        return;
+      }
+    }
     // Build inbound context — the command text is the body
     const attemptContext = {
       Body: commandText,
@@ -1075,7 +1132,7 @@ async function handleSlashCommandAsync(params: {
       NativeChannelId: channelId,
       Timestamp: invocationTimestamp,
       WasMentioned: true,
-      CommandAuthorized: commandAuthorized,
+      CommandAuthorized: access?.commandAccess.authorized ?? commandAuthorized,
       InboundAccessAuthorized: true,
       CommandSource: "native" as const,
       OriginatingChannel: "mattermost" as const,
@@ -1083,9 +1140,34 @@ async function handleSlashCommandAsync(params: {
       ReplyToId: attemptThread.effectiveReplyToId,
       MessageThreadId: attemptThread.effectiveReplyToId,
     };
-    const attemptCtxPayload = forkPlan
-      ? forkPlan.finalizeContext(attemptContext)
-      : finalizeInboundContext(attemptContext);
+    const attemptCtxPayload = access?.commandAccess.authorized
+      ? inbound.buildContext({
+          channel: "mattermost",
+          accountId: attemptRoute.accountId,
+          channelIngress: access,
+          from: attemptContext.From,
+          messageId: invocationSid,
+          sender: { id: senderId, name: senderName },
+          conversation: {
+            kind,
+            id: channelId,
+            nativeChannelId: channelId,
+            routePeer: { kind, id: kind === "direct" ? senderId : channelId },
+            spaceId: teamId,
+            threadId: attemptThread.effectiveReplyToId,
+          },
+          route: {
+            ...attemptRoute,
+            routeSessionKey: attemptRoute.sessionKey,
+            dispatchSessionKey: attemptThread.sessionKey,
+            parentSessionKey: attemptThread.parentSessionKey,
+          },
+          reply: { to, replyToId: attemptThread.effectiveReplyToId },
+          message: { rawBody: commandText },
+          access: { commands: access.commandAccess },
+          extra: attemptContext,
+        })
+      : forkPlan?.finalizeContext(attemptContext) ?? finalizeInboundContext(attemptContext);
     return {
       cfg: attemptCfg,
       route: attemptRoute,
@@ -1106,6 +1188,9 @@ async function handleSlashCommandAsync(params: {
       hasStartedWork: () => hasStartedWork,
       run: async () => {
         const attempt = await resolveDispatchAttempt();
+        if (!attempt) {
+          return;
+        }
         let modelPinResult: ReturnType<typeof pinMattermostExplicitDefaultModelSelection> | undefined;
         lastAttempt = attempt;
         const textLimit = resolveMattermostTextLimit({

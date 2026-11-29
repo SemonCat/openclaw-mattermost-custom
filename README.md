@@ -116,6 +116,12 @@ OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.12.1`; this does
 not establish the runtime version of an installed Gateway.
 
+Ordinary posts and verified slash callbacks preserve their sender, account,
+message, and thread binding through the Gateway's channel ingress API. The
+Gateway still decides whether this plugin may supply trusted participant
+identity. This wiring does not make a standalone install trusted, grant
+operator scopes, or change channel and sender allowlists.
+
 When `messages.statusReactions.enabled` is true, received posts show the configured
 acknowledgement, followed by event-driven thinking, tool, and compaction reactions.
 Successful delivery leaves a completion reaction; actual dispatch or delivery
@@ -332,6 +338,10 @@ or input keeps arriving. This does not enable debounce when its configured delay
 Human posts with a `slack_attachment` link preview pass through normal sender and
 thread checks and stay separate from debounced text. System posts still bypass
 reply admission.
+
+Hydrated Mattermost thread and permalink excerpts use the Gateway's supplemental
+context, like other channels, not a wrapper in the user's message or command
+text. The original thread routing and link visibility checks still apply.
 
 OpenClaw 10.5 retires `conversationLink` from session storage and Gateway session
 rows, and passes only session identity to Control UI header accessories.

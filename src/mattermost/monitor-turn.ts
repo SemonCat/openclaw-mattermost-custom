@@ -22,7 +22,6 @@ import {
   isReplyPayloadTerminalContent,
   stripReplyPayloadResponsePrefix,
 } from "openclaw/plugin-sdk/reply-payload";
-import type { finalizeInboundContext } from "openclaw/plugin-sdk/reply-runtime";
 import { isReplySessionInitConflictError } from "openclaw/plugin-sdk/reply-session-init-runtime";
 import { resolveInboundLastRouteSessionKey } from "openclaw/plugin-sdk/routing";
 import {
@@ -75,7 +74,7 @@ import {
 type MattermostInboundTurnParams = {
   post: MattermostPost;
   rawText: string;
-  ctxPayload: ReturnType<typeof finalizeInboundContext>;
+  ctxPayload: ReturnType<MattermostEventPlan["finalizeContext"]>;
   eventPlan: MattermostEventPlan;
   historyKey: string | null;
   historyLimit: number;

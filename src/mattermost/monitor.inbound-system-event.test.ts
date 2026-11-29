@@ -1069,7 +1069,7 @@ describe("mattermost inbound user posts", () => {
     expect(ctx?.NativeChannelId).toBe("chan-1");
   }, 30_000);
 
-  it("hydrates an automation alert root on the first plain-text thread reply", async () => {
+  it("keeps the first thread reply distinct from the hydrated automation alert", async () => {
     const socket = new FakeWebSocket();
     const abortController = new AbortController();
     mockState.abortController = abortController;
@@ -1150,8 +1150,14 @@ describe("mattermost inbound user posts", () => {
     expect(mockState.dispatchInboundMessage).toHaveBeenCalledTimes(1);
     const ctx = mockState.dispatchInboundMessage.mock.calls.at(0)?.[0].ctx;
     expect(mockState.fetchMattermostPost).toHaveBeenCalledWith(expect.anything(), rootId);
-    expect(ctx?.BodyForAgent).toContain('Automation "daily-diary" failed');
-    expect(ctx?.BodyForAgent).toContain("[Begin untrusted Mattermost thread context]");
+    expect(ctx?.BodyForAgent).toBe("這又怎麼了");
+    expect(ctx?.Body).not.toContain('Automation "daily-diary" failed');
+    expect(ctx?.CommandBody).toBe("這又怎麼了");
+    expect(ctx?.ChannelStructuredContext).toContainEqual({
+      label: "Mattermost thread context",
+      source: "mattermost",
+      payload: expect.stringContaining('Automation "daily-diary" failed'),
+    });
   });
 
   it.each(["before", "after"])("forwards the pipeline model callback %s run start without owning a footer", async (order) => {

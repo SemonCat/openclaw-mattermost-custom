@@ -11,6 +11,8 @@
 // (4) the non-thread and immediate-success paths are unaffected.
 import { ServerResponse, type IncomingMessage } from "node:http";
 import { PassThrough } from "node:stream";
+import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
+import { resolveStableChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/core";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -28,6 +30,10 @@ type DispatchCallRecord = {
 
 const mockState = vi.hoisted(() => ({
   configVersion: 0,
+  hostIngress: false,
+  revokeOnRetry: false,
+  buildContext: vi.fn<typeof buildChannelInboundEventContext>(),
+  resolveIngress: vi.fn<typeof resolveStableChannelMessageIngress>(),
   groups: undefined as Record<string, { systemPrompt?: string; skills?: string[] }> | undefined,
   dispatchFailCount: 0,
   deliverThenFailWithRace: false,
@@ -80,14 +86,27 @@ function resolveAgentRouteMock(params: { cfg: OpenClawConfig }) {
 vi.mock("../runtime.js", () => ({
   getMattermostRuntime: () => ({
     config: {
-      current: () => ({ version: mockState.configVersion, channels: { mattermost: { groups: mockState.groups } } }) as OpenClawConfig,
+      current: () => ({
+        version: mockState.configVersion,
+        channels: {
+          mattermost: {
+            groups: mockState.groups,
+            ...(mockState.hostIngress ? {
+              groupPolicy: "allowlist",
+              groupAllowFrom: mockState.revokeOnRetry && mockState.configVersion > 0
+                ? ["another-user"]
+                : ["user-1"],
+            } : {}),
+          },
+        },
+      }) as OpenClawConfig,
     },
     channel: {
       commands: {
         shouldHandleTextCommands: () => true,
       },
       text: {
-        hasControlCommand: () => false,
+        hasControlCommand: () => mockState.hostIngress,
         resolveTextChunkLimit: () => 4000,
         resolveMarkdownTableMode: () => "collapse",
       },
@@ -98,6 +117,10 @@ vi.mock("../runtime.js", () => ({
         resolveAgentRoute: vi.fn(resolveAgentRouteMock),
       },
       inbound: {
+        ...(mockState.hostIngress ? {
+          buildContext: mockState.buildContext,
+          ingress: { resolveStable: mockState.resolveIngress },
+        } : {}),
         dispatch: vi.fn(async (params: DispatchCallRecord) => {
           mockState.dispatchCalls.push(params);
           const attemptNumber = mockState.dispatchCalls.length;
@@ -129,6 +152,7 @@ vi.mock("../runtime.js", () => ({
 vi.mock("./runtime-api.js", () => ({
   buildModelsProviderData: vi.fn(async () => ({ providers: [], modelNames: new Map() })),
   isRequestBodyLimitError: vi.fn(() => false),
+  isDangerousNameMatchingEnabled: () => false,
   logTypingFailure: vi.fn(),
   prepareSkillCommandsForAgents: vi.fn(() => [{ name: "review_code", skillName: "code-review" }]),
   readRequestBodyWithLimit: vi.fn(async () => "token=valid-token"),
@@ -163,7 +187,8 @@ vi.mock("./model-session-pin.js", () => ({
   rewriteMattermostPinnedModelReply: mockState.rewritePinnedModelReply,
 }));
 
-vi.mock("./monitor-auth.js", () => ({
+vi.mock("./monitor-auth.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./monitor-auth.js")>()),
   authorizeMattermostCommandInvocation: vi.fn(async () => mockState.authDecision),
   normalizeMattermostAllowList: vi.fn((value: unknown) => value),
   resolveMattermostTrustedChatKind: () => "channel",
@@ -299,6 +324,10 @@ describe("slash-http session-admission race retry and fallback", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     mockState.configVersion = 0;
+    mockState.hostIngress = false;
+    mockState.revokeOnRetry = false;
+    mockState.buildContext.mockReset().mockImplementation(buildChannelInboundEventContext);
+    mockState.resolveIngress.mockReset().mockImplementation(resolveStableChannelMessageIngress);
     mockState.groups = undefined;
     mockState.dispatchFailCount = 0;
     mockState.deliverThenFailWithRace = false;
@@ -320,6 +349,50 @@ describe("slash-http session-admission race retry and fallback", () => {
     mockState.pinExplicitDefaultModel.mockClear();
     mockState.pinExplicitDefaultModel.mockResolvedValue({ pinned: false });
     mockState.rewritePinnedModelReply.mockClear();
+  });
+
+  it("binds a verified native command to its real trigger, user, and dispatch thread", async () => {
+    mockState.hostIngress = true;
+    await runHandler({ trigger_id: "native-trigger", root_id: "source-root" });
+    expect(mockState.resolveIngress).toHaveBeenCalledWith(expect.objectContaining({
+      subject: expect.objectContaining({ stableId: "user-1" }),
+      event: expect.objectContaining({ kind: "native-command", mayPair: false }),
+      contextBinding: {
+        agentId: "agent-1",
+        sessionKey: "mattermost:session:v0:thread:source-root",
+        messageId: "native-trigger",
+        nativeChannelId: "chan-1",
+        inboundEventKind: "user_request",
+      },
+    }));
+    expect(mockState.buildContext).toHaveBeenCalledOnce();
+    expect(mockState.buildContext.mock.calls[0]?.[0].channelIngress).toBe(
+      await mockState.resolveIngress.mock.results[0]?.value,
+    );
+    expect(mockState.dispatchCalls[0]?.ctxPayload).toBe(mockState.buildContext.mock.results[0]?.value);
+  });
+
+  it("does not dispatch a retry after the sender loses channel access", async () => {
+    mockState.hostIngress = true;
+    mockState.revokeOnRetry = true;
+    mockState.dispatchFailCount = 1;
+    await runHandler({ trigger_id: "native-trigger" });
+    expect(mockState.resolveIngress).toHaveBeenCalledTimes(2);
+    expect(mockState.buildContext).toHaveBeenCalledOnce();
+    expect(mockState.dispatchCalls).toHaveLength(1);
+    expect(mockState.deliverMattermostReplyPayload).not.toHaveBeenCalled();
+    expect(mockState.sendMessageMattermost).not.toHaveBeenCalled();
+  });
+
+  it("does not ask the host to admit an invalid callback or a synthetic trigger", async () => {
+    mockState.hostIngress = true;
+    const invalid = await runHandler({ token: "wrong-token", trigger_id: "native-trigger" });
+    expect(invalid.res.statusCode).toBe(401);
+    expect(mockState.dispatchCalls).toHaveLength(0);
+    await runHandler();
+    expect(mockState.dispatchCalls).toHaveLength(1);
+    expect(mockState.resolveIngress).not.toHaveBeenCalled();
+    expect(mockState.buildContext).not.toHaveBeenCalled();
   });
 
   it("dispatches an authorized native fork to the existing binding for its source thread", async () => {

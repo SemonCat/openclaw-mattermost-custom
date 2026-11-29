@@ -1,4 +1,6 @@
 // Mattermost tests cover bot-owned thread mention policy without monorepo test helpers.
+import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
+import { resolveStableChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { resolveChannelGroupRequireMention } from "openclaw/plugin-sdk/channel-policy";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MattermostAccountConfig } from "../types.js";
@@ -45,10 +47,13 @@ describe("Mattermost bot-owned thread mention policy", () => {
       },
     };
     const account = resolveMattermostAccount({ cfg, accountId: "default" });
+    const resolveIngress = vi.fn(resolveStableChannelMessageIngress);
+    const buildContext = vi.fn(buildChannelInboundEventContext);
     const core = {
       config: { current: () => cfg },
       channel: {
         activity: { record: vi.fn() },
+        inbound: { ingress: { resolveStable: resolveIngress }, buildContext },
         commands: {
           shouldHandleTextCommands: () => false,
           isControlCommandMessage: () => false,
@@ -106,6 +111,8 @@ describe("Mattermost bot-owned thread mention policy", () => {
     return {
       root,
       request,
+      resolveIngress,
+      buildContext,
       receive: (post: Partial<MattermostPost> = {}) =>
         handler(
           {
@@ -121,6 +128,28 @@ describe("Mattermost bot-owned thread mention policy", () => {
         ),
     };
   }
+
+  it("passes the exact host ingress result and thread-bound context to dispatch", async () => {
+    const fixture = setup({ requireMentionInBotThreads: false });
+    await fixture.receive();
+    expect(fixture.resolveIngress).toHaveBeenCalledWith(expect.objectContaining({
+      channelId: "mattermost",
+      accountId: "default",
+      subject: expect.objectContaining({ stableId: "sender" }),
+      contextBinding: {
+        agentId: "main",
+        sessionKey: "agent:main:mattermost:channel:room:thread:root",
+        messageId: "follow-up",
+        nativeChannelId: "room",
+        inboundEventKind: "user_request",
+      },
+    }));
+    expect(fixture.buildContext).toHaveBeenCalledOnce();
+    expect(fixture.buildContext.mock.calls[0]?.[0].channelIngress).toBe(
+      await fixture.resolveIngress.mock.results[0]?.value,
+    );
+    expect(dispatch.mock.calls[0]?.[1].ctxPayload).toBe(fixture.buildContext.mock.results[0]?.value);
+  });
 
   it("waits for the asynchronous session envelope before dispatch", async () => {
     const fixture = setup({ requireMentionInBotThreads: false });
