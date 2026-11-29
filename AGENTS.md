@@ -121,3 +121,8 @@ The official implementation lives in the OpenClaw monorepo under
 `extensions/mattermost`. Review upstream changes first, then port the equivalent
 source changes into this repository instead of copying monorepo-only build or
 test infrastructure.
+
+Start each OpenClaw release adaptation on `adapt/v<target-version>`. When the
+target changes, align the working branch name with the new version without
+overwriting an existing branch. Before an authorized push, verify the local and
+remote branch names both match the SDK version targeted by the adaptation.
