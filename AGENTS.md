@@ -58,6 +58,12 @@ agent. Create a workspace in that same session only when reuse is impossible.
 Do not create a Ruby-only session for ordinary maintenance, and never stop or
 delete a reused user-visible session.
 
+Delegate OpenClaw core changes to the existing Herdr OpenClaw workspace at
+`~/Documents/Code/Personal/openclaw`, not the live Gateway runtime checkout.
+Keep downstream Mattermost changes in this Herdr Mattermost workspace. For
+mixed tasks, coordinate the SDK contract and validation across both workspaces;
+do not edit the other checkout from this workspace.
+
 ## Validation
 
 Use the narrowest relevant test first, then run the full standalone gate before
