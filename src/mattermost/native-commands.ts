@@ -169,7 +169,8 @@ export async function buildMattermostNativeCommandSpecs(params: {
       toMattermostCommandSpec({
         name,
         description: spec.description,
-        autoCompleteHint: formatAutoCompleteHint(spec.args),
+        autoCompleteHint:
+          name === "fork" ? "[--channel ~channel] [title]" : formatAutoCompleteHint(spec.args),
       }),
     );
   }

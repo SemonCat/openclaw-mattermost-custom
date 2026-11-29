@@ -124,6 +124,9 @@ type MattermostCommandUpdate = {
   auto_complete: boolean;
   auto_complete_desc?: string;
   auto_complete_hint?: string;
+  display_name?: string;
+  icon_url?: string;
+  username?: string;
 };
 
 export type MattermostCommandResponse = {
@@ -136,6 +139,10 @@ export type MattermostCommandResponse = {
   auto_complete: boolean;
   auto_complete_desc?: string;
   auto_complete_hint?: string;
+  description?: string;
+  display_name?: string;
+  icon_url?: string;
+  username?: string;
   creator_id?: string;
   create_at?: number;
   update_at?: number;
@@ -246,7 +253,7 @@ async function resolveReusedCommandToken(
 
 /**
  * Reconcile one already-selected trigger against the commands this bot owns for it:
- * reuse as-is, update on callback drift, or create fresh.
+ * reuse as-is, update callback settings or the fork hint, or create fresh.
  */
 async function reconcileMattermostCommandTrigger(params: {
   client: MattermostClient;
@@ -278,12 +285,12 @@ async function reconcileMattermostCommandTrigger(params: {
     );
   }
   const existingCmd = ownedCommands[0];
-  const existingNeedsUpdate = existingCmd
-    ? existingCmd.url !== callbackUrl || existingCmd.method !== MATTERMOST_SLASH_POST_METHOD
-    : false;
+  const callbackDrift = existingCmd &&
+    (existingCmd.url !== callbackUrl || existingCmd.method !== MATTERMOST_SLASH_POST_METHOD);
+  const forkHintDrift = existingCmd && spec.originalName === "fork" &&
+    spec.autoCompleteHint !== undefined && existingCmd.auto_complete_hint !== spec.autoCompleteHint;
 
-  // Already registered with the correct callback URL and method.
-  if (existingCmd && !existingNeedsUpdate) {
+  if (existingCmd && !callbackDrift && !forkHintDrift) {
     log?.(`mattermost: command /${trigger} already registered (id=${existingCmd.id})`);
     return {
       id: existingCmd.id,
@@ -295,11 +302,9 @@ async function reconcileMattermostCommandTrigger(params: {
     };
   }
 
-  // Exists but has drifted critical callback fields: attempt to reconcile by
-  // updating (useful during callback URL migrations or method drift).
-  if (existingCmd && existingNeedsUpdate) {
+  if (existingCmd) {
     log?.(
-      `mattermost: command /${trigger} exists with different callback settings; updating (id=${existingCmd.id})`,
+      `mattermost: updating ${callbackDrift ? "callback settings" : "autocomplete hint"} for /${trigger} (id=${existingCmd.id})`,
     );
     try {
       await beforeMutation();
@@ -311,10 +316,15 @@ async function reconcileMattermostCommandTrigger(params: {
           trigger,
           method: MATTERMOST_SLASH_POST_METHOD,
           url: callbackUrl,
-          description,
-          auto_complete: spec.autoComplete,
-          auto_complete_desc: description,
+          description: callbackDrift ? description : existingCmd.description,
+          auto_complete: callbackDrift ? spec.autoComplete : existingCmd.auto_complete,
+          auto_complete_desc: callbackDrift ? description : existingCmd.auto_complete_desc,
           auto_complete_hint: spec.autoCompleteHint,
+          ...(!callbackDrift ? {
+            display_name: existingCmd.display_name,
+            icon_url: existingCmd.icon_url,
+            username: existingCmd.username,
+          } : {}),
         },
         abortSignal,
       );

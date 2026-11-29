@@ -320,7 +320,7 @@ A missing slug creates a private channel with the
 requester and bot. An explicit channel ID must already exist. Both parties must
 belong to an existing destination, and its audience must be contained in the
 source audience. A private or restricted source cannot fork into a public
-channel. The autocomplete hint remains `[title]`.
+channel. The native autocomplete hint is `[--channel ~channel] [title]`.
 
 When inbound debounce is enabled, a quiet text buffer checks the durable lane backlog
 before flushing. Compatible input from the same sender/channel/thread can join the

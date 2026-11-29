@@ -1,6 +1,8 @@
 // Mattermost tests cover dynamic native command enumeration, root-first naming, and collision fallback.
 import { describe, expect, it, vi } from "vitest";
+import type { MattermostClient } from "./client.js";
 import type { OpenClawConfig, RuntimeEnv } from "./runtime-api.js";
+import { registerSlashCommands } from "./slash-commands.js";
 
 const mockState = vi.hoisted(() => ({
   listNativeCommandSpecsForConfig: vi.fn(),
@@ -106,6 +108,52 @@ describe("sanitizeMattermostCommandTrigger", () => {
 });
 
 describe("buildMattermostNativeCommandSpecs", () => {
+  it.each(["fork", "oc_fork"])("updates the saved /%s hint once with the optional channel syntax", async (trigger) => {
+    mockState.listNativeCommandSpecsForConfig.mockReturnValue([
+      {
+        name: "fork",
+        description: "Fork this conversation into a separate thread.",
+        args: [{ name: "title" }],
+      },
+    ]);
+    mockState.listProviderPluginCommandSpecs.mockReturnValue([]);
+    const commands = await buildMattermostNativeCommandSpecs({
+      cfg: {}, nativeSkills: false, runtime: testRuntime(),
+    });
+    const expectedHint = "[--channel ~channel] [title]";
+    const callbackUrl = "https://gateway.example.com/callback";
+    const foreign = { id: "foreign-fork", creator_id: "someone-else", trigger: "fork" };
+    let existing = {
+      id: "owned-fork", token: "fork-token", team_id: "team-1", trigger, creator_id: "bot",
+      method: "P", url: callbackUrl, auto_complete: true, auto_complete_hint: "[title]",
+      auto_complete_desc: "Owned description", description: "Owned description",
+      display_name: "Fork thread", icon_url: "https://chat.example.com/icon.png", username: "Fork bot",
+    };
+    const request = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path.startsWith("/commands?")) return trigger === "fork" ? [existing] : [foreign, existing];
+      if (path === "/commands/owned-fork" && init?.method === "PUT") {
+        const { token, creator_id, ...saved } = existing;
+        expect(JSON.parse(String(init.body))).toEqual({ ...saved, auto_complete_hint: expectedHint });
+        existing = { ...existing, auto_complete_hint: expectedHint };
+        return existing;
+      }
+      throw new Error(`Unexpected command request: ${init?.method ?? "GET"} ${path}`);
+    });
+    const client = {
+      baseUrl: "https://chat.example.com", apiBaseUrl: "https://chat.example.com/api/v4",
+      token: "bot-token",
+      request: async <T>(path: string, init?: RequestInit) => await request(path, init) as T,
+      fetchImpl: vi.fn<typeof fetch>(),
+    } satisfies MattermostClient;
+    const register = () => registerSlashCommands({
+      client, teamId: "team-1", creatorUserId: "bot", callbackUrl, commands,
+    });
+    await expect(register()).resolves.toMatchObject([{ id: "owned-fork", trigger, token: "fork-token" }]);
+    await expect(register()).resolves.toMatchObject([{ id: "owned-fork", trigger, token: "fork-token" }]);
+    expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(1);
+    expect(commands[0]?.autoCompleteHint).toBe(expectedHint);
+  });
+
   it("uses the root command name when it does not collide with a Mattermost built-in", async () => {
     mockState.listNativeCommandSpecsForConfig.mockReturnValue([
       { name: "stop", description: "Stop the current run.", acceptsArgs: false },
