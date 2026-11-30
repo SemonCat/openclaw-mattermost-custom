@@ -237,7 +237,8 @@ export async function findMattermostManualRestartTask(params: MattermostPostIden
 
     const tasks = sortNewestFirst(messages.filter((post) => {
       if (!post.id || post.delete_at || post.channel_id !== channelId ||
-          post.root_id !== threadId || post.user_id !== botUserId) return false;
+          post.root_id !== threadId || post.user_id !== botUserId ||
+          post.props?.from_webhook) return false;
       const identity = readPostIdentity(post);
       return (identity?.kind === "task_progress" || identity?.kind === "subagent_progress") &&
         identity.accountId === params.accountId && identity.agentId === params.agentId &&

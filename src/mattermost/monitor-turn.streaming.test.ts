@@ -96,12 +96,12 @@ function fixture(
         const replies = [...posts.values()]
           .filter((post) => post.root_id === id && (post.create_at ?? 0) < before)
           .sort((left, right) => (right.create_at ?? 0) - (left.create_at ?? 0));
-        const thread = [posts.get(id), ...replies.slice(0, limit - 1)]
+        const thread = [posts.get(id), ...replies.slice(0, limit)]
           .filter((post): post is MattermostPost => post !== undefined);
         return {
           order: thread.map((post) => post.id),
           posts: Object.fromEntries(thread.map((post) => [post.id, post])),
-          has_next: replies.length >= limit,
+          has_next: replies.length > limit,
         } as T;
       }
       const post = posts.get(id);
@@ -1306,6 +1306,16 @@ describe("Mattermost monitor streaming boundaries", () => {
     vi.useFakeTimers();
     const f = fixture("partial");
     const inbound = seedRestartCancelledCard(f, 431);
+    const original = f.posts.get("original-card")!;
+    original.type = "custom_openclaw_task";
+    original.props!.openclaw_task_mobile = { version: 1, source_message: original.message };
+    original.message = "#### Task progress · Cancelled";
+    f.posts.set("webhook-card", {
+      ...original,
+      id: "webhook-card",
+      create_at: original.create_at! + 1000,
+      props: { ...original.props, from_webhook: "true" },
+    });
     const requester = { postId: "original-input", senderId: "user-1" };
     if (hasBinding) {
       f.posts.get("older-430")!.user_id = "user-2";
@@ -1349,6 +1359,7 @@ describe("Mattermost monitor streaming boundaries", () => {
     }
     const creates = f.calls.filter((call) => call.path === "/posts" && call.method === "POST");
     expect(creates).toHaveLength(1);
+    expect(f.calls.some((call) => call.path === "/posts/webhook-card/patch")).toBe(false);
     expect(f.calls.indexOf(writes[0]!)).toBeLessThan(f.calls.indexOf(creates[0]!));
     expect(f.posts.get("post-1")).toMatchObject({
       message: "Verified.",
@@ -1362,11 +1373,13 @@ describe("Mattermost monitor streaming boundaries", () => {
 
   it.each(["ordinary input", "different requester", "other participant before a legacy card",
     "different persisted requester", "newer task", "intervening task without a card",
-    "new task before restart", "truncated before requester"])(
+    "new task before restart", "other participant in the 30th preceding reply", "truncated before requester"])(
     "keeps a new task separate from a restart-cancelled card for %s",
     async (scenario) => {
       const f = fixture("off");
-      const inbound = seedRestartCancelledCard(f);
+      const atWindowBoundary = scenario === "other participant in the 30th preceding reply";
+      const inbound = seedRestartCancelledCard(f, atWindowBoundary ? 29 : 0);
+      if (atWindowBoundary) f.posts.get("older-1")!.user_id = "user-2";
       const original = f.posts.get("original-card")!;
       const originalMessage = original.message;
       if (scenario === "ordinary input") inbound.message = "Please tackle a new task.";
@@ -1396,7 +1409,7 @@ describe("Mattermost monitor streaming boundaries", () => {
         });
       }
       if (scenario === "truncated before requester") {
-        for (let index = 0; index < 28; index += 1) {
+        for (let index = 0; index < 29; index += 1) {
           const id = `later-${index}`;
           f.posts.set(id, { ...inbound, id, create_at: inbound.create_at! - 500 + index });
         }

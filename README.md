@@ -931,7 +931,7 @@ explanation payload. Raw exceptions and arbitrary reason text stay out of the ca
 
 A standalone `繼續` reply can resume a task card cancelled by a Gateway restart.
 The sender must match the thread root author and the nearest ordinary input
-before the card. The plugin checks up to 30 posts before the reply and considers
+before the card. The plugin checks up to 30 preceding replies and considers
 the single newest bot-owned task card for the exact route. New cards record the
 requester's post and sender. Older cards require a single author across the
 ordinary inputs visible before the card in that window. Ordinary input after

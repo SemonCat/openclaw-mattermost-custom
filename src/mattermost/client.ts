@@ -611,13 +611,17 @@ export async function fetchMattermostPostThread(
   if (!parsed.success || parsed.data.order.some((postId) => !parsed.data.posts[postId])) {
     throw new Error("Unexpected Mattermost post thread response.");
   }
-  const messages = parsed.data.order
-    .slice(0, limit)
-    .map((postId) => parsed.data.posts[postId] as MattermostPost);
+  const order = parsed.data.order;
+  const anchored = options.beforeCreateAt !== undefined;
+  const page = anchored ? order.filter((postId) => postId !== rootPostId) : order;
+  const selected = page.slice(0, limit);
+  if (anchored && order.includes(rootPostId)) {
+    selected.unshift(rootPostId);
+  }
   return {
-    messages,
+    messages: selected.map((postId) => parsed.data.posts[postId] as MattermostPost),
     hasMore:
-      parsed.data.order.length > limit ||
+      page.length > limit ||
       Boolean(parsed.data.next_post_id) ||
       Boolean(parsed.data.prev_post_id) ||
       parsed.data.has_next === true,
