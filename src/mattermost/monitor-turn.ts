@@ -175,12 +175,16 @@ export async function dispatchMattermostInboundTurn(
     log: monitor.logVerboseMessage,
   });
   reactions.startIngressReceipt();
-  const restartTask = rawText === "繼續" && (ctxPayload.MessageSids?.length ?? 0) < 2
+  const hasSingleSource = (ctxPayload.MessageSids?.length ?? 0) < 2;
+  const restartTask = rawText === "繼續" && hasSingleSource
     ? await findMattermostManualRestartTask({
         client, botUserId, source: post, senderId, channelId, threadId: effectiveReplyToId,
         accountId: account.accountId, agentId: route.agentId, log: monitor.logVerboseMessage,
       })
     : undefined;
+  const taskRequester = restartTask ? restartTask.requester
+    : post.id && post.user_id === senderId && hasSingleSource
+      ? { postId: post.id, senderId } : null;
   const {
     deliveryBarrier,
     replyOptions,
@@ -232,7 +236,7 @@ export async function dispatchMattermostInboundTurn(
       agentId: route.agentId,
       channelId,
       ...(effectiveReplyToId ? { threadId: effectiveReplyToId } : {}),
-    }),
+    }, taskRequester),
     claimResultPost: async () => await claimResultPost?.(),
     onSettled: stopAgentEvents,
     log: monitor.logVerboseMessage,

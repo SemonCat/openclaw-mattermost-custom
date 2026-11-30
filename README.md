@@ -932,11 +932,12 @@ explanation payload. Raw exceptions and arbitrary reason text stay out of the ca
 A standalone `繼續` reply can resume a task card cancelled by a Gateway restart.
 The sender must match the thread root author and the nearest ordinary input
 before the card. The plugin checks up to 30 posts before the reply and considers
-the single newest bot-owned task card for the exact route. It requires the
-structured restart cancellation on that card and enough history to verify its
-requester. Later ordinary input closes that path unless it is another standalone
-`繼續` from the same sender. An admitted run updates the original post with its
-checklist, new subagents, and terminal status. An empty yield keeps the card
+the single newest bot-owned task card for the exact route. New cards record the
+requester's post and sender. Older cards require a single author across the
+ordinary inputs visible before the card in that window. Ordinary input after
+the card was created closes this path, except for standalone `繼續` replies from
+the same sender after the restart cancellation. An admitted run updates the
+original post with its checklist, new subagents, and terminal status. An empty yield keeps the card
 cancelled so a later explicit reply can retry. A host receipt for pending exec
 work keeps the resumed card active and lets the existing exec continuation settle it.
 

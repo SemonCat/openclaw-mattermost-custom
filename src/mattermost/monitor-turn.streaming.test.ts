@@ -257,7 +257,8 @@ function seedRestartCancelledCard(f: ReturnType<typeof fixture>, earlierReplies 
   for (let index = 0; index < earlierReplies; index += 1) {
     const id = `older-${index}`;
     f.posts.set(id, {
-      id, channel_id: "channel-1", root_id: "thread-1", user_id: "user-2",
+      id, channel_id: "channel-1", root_id: "thread-1",
+      user_id: index < earlierReplies - 30 ? "user-2" : "user-1",
       create_at: now - 200_000 + index, message: "Earlier discussion",
     });
   }
@@ -1286,7 +1287,10 @@ describe("Mattermost monitor streaming boundaries", () => {
     expect(card?.message).toContain("Task progress · Cancelled");
     expect(card?.message).toContain("- [x] Inspect");
     expect(card?.props).toMatchObject({
-      openclaw_mattermost: { kind: "task_progress" },
+      openclaw_mattermost: {
+        kind: "task_progress",
+        requester: { postId: "source-post", senderId: "user-1" },
+      },
       openclaw_task_progress: {
         status: "cancelled",
         explanation: "Task cancelled: Gateway restart.",
@@ -1298,10 +1302,15 @@ describe("Mattermost monitor streaming boundaries", () => {
     ]);
   });
 
-  it("updates the same restart-cancelled post with resumed plan, subagent and terminal status", async () => {
+  it.each([false, true])("updates the same restart-cancelled post with resumed plan, subagent and terminal status (recorded requester: %s)", async (hasBinding) => {
     vi.useFakeTimers();
     const f = fixture("partial");
     const inbound = seedRestartCancelledCard(f, 431);
+    const requester = { postId: "original-input", senderId: "user-1" };
+    if (hasBinding) {
+      f.posts.get("older-430")!.user_id = "user-2";
+      Object.assign(f.posts.get("original-card")!.props!.openclaw_mattermost!, { requester });
+    }
     await f.run(async (params) => {
       params.replyOptions?.onAgentRunStart?.("resume-run");
       await params.replyOptions?.onPlanUpdate?.({
@@ -1335,6 +1344,9 @@ describe("Mattermost monitor streaming boundaries", () => {
       status: "completed",
       work_sessions: [expect.objectContaining({ label: "Validation", status: "completed" })],
     });
+    if (hasBinding) {
+      expect(f.posts.get("original-card")?.props?.openclaw_mattermost).toMatchObject({ requester });
+    }
     const creates = f.calls.filter((call) => call.path === "/posts" && call.method === "POST");
     expect(creates).toHaveLength(1);
     expect(f.calls.indexOf(writes[0]!)).toBeLessThan(f.calls.indexOf(creates[0]!));
@@ -1348,8 +1360,9 @@ describe("Mattermost monitor streaming boundaries", () => {
     }));
   });
 
-  it.each(["ordinary input", "different requester", "newer task", "intervening task without a card",
-    "truncated before requester"])(
+  it.each(["ordinary input", "different requester", "other participant before a legacy card",
+    "different persisted requester", "newer task", "intervening task without a card",
+    "new task before restart", "truncated before requester"])(
     "keeps a new task separate from a restart-cancelled card for %s",
     async (scenario) => {
       const f = fixture("off");
@@ -1358,15 +1371,27 @@ describe("Mattermost monitor streaming boundaries", () => {
       const originalMessage = original.message;
       if (scenario === "ordinary input") inbound.message = "Please tackle a new task.";
       if (scenario === "different requester") f.posts.get("original-input")!.user_id = "user-2";
+      if (scenario === "other participant before a legacy card" || scenario === "different persisted requester") {
+        const input = f.posts.get("original-input")!;
+        f.posts.set("participant-request", {
+          ...input, id: "participant-request", user_id: "user-2", create_at: input.create_at! - 1000,
+        });
+        if (scenario === "different persisted requester") {
+          Object.assign(original.props!.openclaw_mattermost!, {
+            requester: { postId: "participant-request", senderId: "user-2" },
+          });
+        }
+      }
       if (scenario === "newer task") {
         f.posts.set("newer-card", {
           ...original, id: "newer-card", create_at: inbound.create_at! - 1000,
           message: "#### Task progress · Completed",
         });
       }
-      if (scenario === "intervening task without a card") {
+      if (scenario === "intervening task without a card" || scenario === "new task before restart") {
         f.posts.set("new-input", {
-          ...inbound, id: "new-input", create_at: inbound.create_at! - 1000,
+          ...inbound, id: "new-input",
+          create_at: scenario === "new task before restart" ? original.update_at! - 1000 : inbound.create_at! - 1000,
           message: "Check the release calendar.",
         });
       }

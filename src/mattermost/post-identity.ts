@@ -27,6 +27,12 @@ type MattermostPostIdentity = {
 
 export type MattermostPostIdentityScope = Omit<MattermostPostIdentity, "version" | "kind">;
 
+type MattermostTaskRequester = { postId: string; senderId: string };
+
+type MattermostManualRestartTask = NonNullable<ReturnType<typeof readMattermostRestartCancelledTask>> & {
+  requester?: MattermostTaskRequester;
+};
+
 export type MattermostRecoveryPostIdentity = {
   taskPost: MattermostPost;
   resultPost?: MattermostPost;
@@ -66,12 +72,14 @@ function readPostIdentity(post: MattermostPost): MattermostPostIdentity | undefi
 export function buildMattermostPostIdentityProps(
   kind: MattermostDurablePostKind,
   scope: MattermostPostIdentityScope,
+  requester?: MattermostTaskRequester | null,
 ): Record<string, unknown> {
   return {
     [MATTERMOST_IDENTITY_PROP]: {
       version: MATTERMOST_IDENTITY_VERSION,
       kind,
       ...scope,
+      ...(requester !== undefined ? { requester } : {}),
     },
   };
 }
@@ -213,7 +221,7 @@ export async function findMattermostManualRestartTask(params: MattermostPostIden
   source: MattermostPost;
   senderId: string;
   log: (message: string) => void;
-}): Promise<ReturnType<typeof readMattermostRestartCancelledTask>> {
+}): Promise<MattermostManualRestartTask | undefined> {
   const { source, senderId, botUserId, channelId, threadId } = params;
   const sourceCreatedAt = source.create_at;
   if (!isStandaloneRestartRequest(source) || !isOrdinaryInput(source, botUserId) ||
@@ -254,10 +262,21 @@ export async function findMattermostManualRestartTask(params: MattermostPostIden
     ));
     const author = inputs.find((post) => post.create_at <= taskCreatedAt);
     if (author?.user_id !== senderId || author.create_at === taskCreatedAt ||
-        inputs.some((post) => post.create_at === author.create_at && post.user_id !== senderId) ||
-        inputs.some((post) => post.create_at >= cancelledAt &&
-          (post.user_id !== senderId || !isStandaloneRestartRequest(post)))) return undefined;
-    return restored;
+        inputs.some((post) => post.create_at >= taskCreatedAt &&
+          (post.create_at <= cancelledAt || post.user_id !== senderId ||
+            !isStandaloneRestartRequest(post)))) return undefined;
+
+    const requester = readRecord(task.props?.[MATTERMOST_IDENTITY_PROP])?.requester;
+    if (requester === undefined) {
+      return inputs.some((post) => post.create_at < taskCreatedAt && post.user_id !== senderId)
+        ? undefined : restored;
+    }
+    const binding = readRecord(requester);
+    if (!author.id || binding?.postId !== author.id || binding.senderId !== senderId ||
+        inputs.some((post) => post.id !== author.id && post.create_at === author.create_at)) {
+      return undefined;
+    }
+    return { ...restored, requester: { postId: author.id, senderId } };
   } catch (error: unknown) {
     params.log(`mattermost manual restart task lookup failed: ${String(error)}`);
     return undefined;
