@@ -922,12 +922,12 @@ produce Incomplete. Historical children without that pending-work evidence are
 not adopted merely because they share a thread.
 
 Cancelled cards include a reason when evidenced by the host's stable `restart`
-or `superseded` stop reason. A generic abort says
+or `superseded` stop reason or its typed restart abort error. A generic abort says
 `Task cancelled; reason unavailable.` It does not attribute cancellation to a
-person. Raw exceptions and arbitrary reason text are never copied to the
-card. Explicit timeout facts take precedence over a mechanical abort and render
-Failed with a timeout note. These notes use the existing Markdown/explanation
-payload, so web, desktop, mobile and Markdown fallback show the same information.
+person. Failed cards describe the recorded timeout, agent failure, turn dispatch
+failure, reply delivery failure, or failed subagent. Explicit timeout facts take
+precedence over a mechanical abort. These notes use the existing Markdown and
+explanation payload. Raw exceptions and arbitrary reason text stay out of the card.
 
 A native automatic parent continuation can update that same card when committed
 transcript provenance identifies `subagent_settle` from a child recorded by the

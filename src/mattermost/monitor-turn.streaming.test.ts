@@ -42,7 +42,10 @@ vi.mock("./send.js", async (importOriginal) => ({
 
 type BufferedParams = Parameters<typeof dispatchReplyWithBufferedBlockDispatcher>[0];
 type Dispatch = NonNullable<BufferedParams["dispatchReplyFromConfig"]>;
-type Script = (params: Parameters<Dispatch>[0]) => Promise<void>;
+type Script = (
+  params: Parameters<Dispatch>[0],
+  delivery: ChannelInboundTurnPlan["delivery"],
+) => Promise<void>;
 
 afterEach(() => {
   vi.useRealTimers();
@@ -155,7 +158,7 @@ function fixture(
               onError: turn.delivery.onError },
             replyOptions: turn.replyOptions,
             dispatchReplyFromConfig: async (options) => {
-              await script(options);
+              await script(options, turn.delivery);
               return {
                 queuedFinal: false,
                 counts: options.dispatcher.getQueuedCounts(),
@@ -1202,6 +1205,102 @@ describe("Mattermost monitor streaming boundaries", () => {
       expect(writes.some((call) => call.path === "/posts/post-2/patch" && call.body.message === "Stopped.")).toBe(true);
     },
   );
+
+  it("records a Gateway restart on the original task card after clearing transient progress", async () => {
+    vi.useFakeTimers();
+    const f = fixture("progress");
+    f.monitor.account.config.streaming!.progress!.toolProgress = true;
+    const restart = Object.assign(new Error("agent run aborted for restart"), {
+      name: "AbortError",
+      code: "OPENCLAW_RESTART_ABORT",
+    });
+    await expect(f.run(async (params) => {
+      params.replyOptions?.onAgentRunStart?.("interrupted-run");
+      await params.replyOptions?.onPlanUpdate?.({
+        steps: [
+          { step: "Inspect", status: "completed" },
+          { step: "Implement", status: "in_progress" },
+        ],
+      });
+      await params.replyOptions?.onItemEvent?.({
+        itemId: "tool-1", kind: "tool", name: "read", phase: "start", status: "running",
+      });
+      await vi.advanceTimersByTimeAsync(1200);
+      expect([...f.posts.keys()]).toEqual(["post-1", "post-2"]);
+      throw restart;
+    })).rejects.toBe(restart);
+
+    expect([...f.posts.keys()]).toEqual(["post-1"]);
+    const card = f.posts.get("post-1");
+    expect(card?.message).toContain("Task progress · Cancelled");
+    expect(card?.message).toContain("- [x] Inspect");
+    expect(card?.props).toMatchObject({
+      openclaw_mattermost: { kind: "task_progress" },
+      openclaw_task_progress: {
+        status: "cancelled",
+        explanation: "Task cancelled: Gateway restart.",
+        source_message: card?.message,
+      },
+    });
+    expect(f.calls.filter((call) => call.method === "DELETE")).toEqual([
+      expect.objectContaining({ path: "/posts/post-2" }),
+    ]);
+  });
+
+  it("records a final reply delivery failure on the existing task card", async () => {
+    const f = fixture("off");
+    normalSend.mockRejectedValueOnce(new Error("PRIVATE_DELIVERY_DETAIL"));
+    await f.run(async (params) => {
+      await params.replyOptions?.onPlanUpdate?.({
+        steps: [{ step: "Inspect", status: "completed" }],
+      });
+      await f.final(params, "Inspection complete.");
+    });
+
+    expect([...f.posts.keys()]).toEqual(["post-1"]);
+    expect(f.posts.get("post-1")?.message).toContain("Task progress · Failed");
+    expect(f.posts.get("post-1")?.message).toContain("Task failed: Mattermost could not publish a reply.");
+    expect(f.posts.get("post-1")?.message).not.toContain("PRIVATE_DELIVERY_DETAIL");
+  });
+
+  it("completes the original task card when final delivery succeeds on fallback", async () => {
+    const f = fixture("off");
+    const inboundRun = vi.spyOn(f.monitor.core.channel.inbound, "run");
+    const primaryError = new Error("Primary delivery failed");
+    normalSend.mockRejectedValueOnce(primaryError).mockResolvedValueOnce({
+      messageId: "fallback-result",
+      channelId: "channel-1",
+      content: "Fallback answer",
+      receipt: createMessageReceiptFromOutboundResults({
+        kind: "text",
+        results: [{ channel: "mattermost", channelId: "channel-1", messageId: "fallback-result" }],
+      }),
+    });
+
+    await f.run(async (params, delivery) => {
+      await params.replyOptions?.onPlanUpdate?.({
+        steps: [{ step: "Inspect", status: "completed" }],
+      });
+      const info = { kind: "final" } as const;
+      await expect(delivery.deliver({ text: "Primary answer" }, info)).rejects.toBe(primaryError);
+      await delivery.onError?.(primaryError, info);
+      await f.final(params, "Fallback answer");
+    });
+
+    const result = await inboundRun.mock.results[0]?.value;
+    expect(result).toMatchObject({
+      dispatchResult: {
+        settledReceipt: {
+          anyVisibleDelivered: true,
+          counts: { final: { delivered: 1, failedBeforeSend: 0, failedAfterSend: 0 } },
+        },
+      },
+    });
+    expect(result?.dispatched && result.dispatchResult).not.toHaveProperty("failedCounts");
+    expect(normalSend.mock.calls.map(([, text]) => text)).toEqual(["Primary answer", "Fallback answer"]);
+    expect([...f.posts.keys()]).toEqual(["post-1"]);
+    expect(f.posts.get("post-1")?.message).toContain("Task progress · Completed");
+  });
 
   it.each([
     { outcome: "completed", savesPlan: true, chained: false, expectedStatus: "Completed" },

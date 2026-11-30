@@ -15,8 +15,9 @@ import {
   listMessageReceiptPlatformIds,
   resolveChannelMessageSourceReplyDeliveryMode,
 } from "openclaw/plugin-sdk/channel-outbound";
-import { PlatformMessageNotDispatchedError } from "openclaw/plugin-sdk/error-runtime";
+import { extractErrorCode, PlatformMessageNotDispatchedError } from "openclaw/plugin-sdk/error-runtime";
 import { getGlobalHookRunner } from "openclaw/plugin-sdk/plugin-runtime";
+import type { DispatchReplyWithBufferedBlockDispatcher } from "openclaw/plugin-sdk/reply-dispatch-runtime";
 import {
   getReplyPayloadTtsSupplement,
   isReplyPayloadTerminalContent,
@@ -85,13 +86,9 @@ type MattermostInboundTurnParams = {
   ackGate: Omit<MattermostTurnReactionGateFacts, "isDirect" | "isGroup">;
 };
 
-type MattermostReplyDispatchResult = {
-  queuedFinal?: boolean;
-  counts?: Partial<Record<"tool" | "block" | "final", number>>;
-  failedCounts?: Partial<Record<"tool" | "block" | "final", number>>;
-  observedReplyDelivery?: boolean;
-  deferredToActiveRun?: "steer" | "followup";
-};
+type MattermostReplyDispatchResult = Partial<
+  Awaited<ReturnType<DispatchReplyWithBufferedBlockDispatcher>>
+>;
 
 function readVisibleWorkSessionStatus(
   value: unknown,
@@ -512,6 +509,7 @@ export async function dispatchMattermostInboundTurn(
     },
   };
   let anyReplyDelivered = false;
+  let finalReplyDeliveryError = false;
   let queuedFollowupActive = false;
   let queuedFollowupDeliveryError = false;
   let sourceQueuedLifecycleObserved = false;
@@ -523,6 +521,7 @@ export async function dispatchMattermostInboundTurn(
       return;
     }
     queuedFollowupActive = true;
+    finalReplyDeliveryError = false;
     queuedFollowupDeliveryError = false;
     anyReplyDelivered = false;
     reactions.admitQueuedFollowup();
@@ -832,6 +831,7 @@ export async function dispatchMattermostInboundTurn(
     },
     onError: (err, info) => {
       if (info.kind === "final") {
+        finalReplyDeliveryError = true;
         previewLifecycle.observeFailure();
       }
       if (queuedFollowupActive) {
@@ -846,7 +846,7 @@ export async function dispatchMattermostInboundTurn(
   });
 
   const turnStartedAt = Date.now();
-  let dispatchError = false;
+  let dispatchFailure: "restart" | "dispatch" | undefined;
   let turnResult: Awaited<ReturnType<typeof core.channel.inbound.run>> | undefined;
   let presentationCleanupStarted = false;
   const finishPresentation = async () => {
@@ -863,7 +863,14 @@ export async function dispatchMattermostInboundTurn(
     const dispatchResult = turnResult?.dispatched
       ? (turnResult.dispatchResult as MattermostReplyDispatchResult)
       : undefined;
-    const finalDeliveryFailed = (dispatchResult?.failedCounts?.final ?? 0) > 0;
+    const finalCounts = dispatchResult?.settledReceipt?.counts.final;
+    const failedFinalCount = finalCounts
+      ? finalCounts.failedBeforeSend + finalCounts.failedAfterSend
+      : dispatchResult?.failedCounts?.final;
+    const finalDeliveryFailed =
+      failedFinalCount === undefined ? finalReplyDeliveryError : failedFinalCount > 0;
+    const deliveryFailed = finalDeliveryFailed || queuedFollowupDeliveryError;
+    const presentationFailed = dispatchFailure !== undefined || deliveryFailed;
     // Silent progress is not an answer. Retire it even when no final was sent or
     // execution failed; an adopted draft belongs to the host continuation.
     if (!progressDraftAdopted && draftStream.isSilent?.() === true) {
@@ -873,9 +880,7 @@ export async function dispatchMattermostInboundTurn(
         monitor.logVerboseMessage(`mattermost progress preview cleanup failed: ${String(err)}`);
       }
     }
-    await previewLifecycle.cleanup({
-      failed: dispatchError || finalDeliveryFailed || queuedFollowupDeliveryError,
-    });
+    await previewLifecycle.cleanup({ failed: presentationFailed });
     try {
       const pendingChildEvents: MattermostTaskProgressAgentEvent[] = [];
       const directChildSessions: MattermostVisibleWorkSession[] = core.agent.session
@@ -937,12 +942,13 @@ export async function dispatchMattermostInboundTurn(
     }
     await taskProgressCard.finish({
       outcome: readAgentRunTerminalOutcome(dispatchResult),
-      deliveryFailed: dispatchError || finalDeliveryFailed || queuedFollowupDeliveryError,
+      dispatchFailure,
+      deliveryFailed,
       execContinuationPending: continuationOwner?.prepareInitialFinish(),
     });
     continuationOwner?.finishInitial();
     await reactions.finish({
-      dispatchError: dispatchError || finalDeliveryFailed || queuedFollowupDeliveryError,
+      dispatchError: presentationFailed,
       anyReplyDelivered: anyReplyDelivered || hasVisibleInboundReplyDispatch(dispatchResult),
     });
   };
@@ -1211,7 +1217,7 @@ export async function dispatchMattermostInboundTurn(
         }),
     });
   } catch (err) {
-    dispatchError = true;
+    dispatchFailure = extractErrorCode(err) === "OPENCLAW_RESTART_ABORT" ? "restart" : "dispatch";
     if (
       ingressHandedOff ||
       hasStartedWork ||

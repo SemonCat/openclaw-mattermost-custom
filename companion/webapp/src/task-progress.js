@@ -126,6 +126,8 @@
                     ? h('span', {className: 'oc-task-summary', role: 'status'}, summary) : null,
                 childSummary ? h('span', {className: 'oc-task-child-summary'}, childSummary) : null,
                 h('span', {className: 'oc-card-hint', 'aria-hidden': true})),
+            !card.hasPlan && card.explanation ? h('section', {className: 'oc-task-section'},
+                h('div', {className: 'oc-task-explanation'}, markdown(card.explanation))) : null,
             card.hasPlan && (card.explanation || card.steps.length) ? h('section', {className: 'oc-task-section'},
                 h('h4', {className: 'oc-task-subtitle'}, 'Plan'),
                 card.explanation ? h('div', {className: 'oc-task-explanation'}, markdown(card.explanation)) : null,

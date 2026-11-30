@@ -756,10 +756,12 @@ describe("Mattermost durable task progress card", () => {
     { data: { aborted: true, error: "SECRET_DIAGNOSTIC" }, status: "Cancelled", note: "Task cancelled; reason unavailable." },
     { data: { status: "cancelled", stopReason: "stop" }, status: "Cancelled", note: "Task cancelled; reason unavailable." },
     { data: { aborted: true, stopReason: "restart" }, status: "Cancelled", note: "Task cancelled: Gateway restart." },
+    { data: { phase: "error", stopReason: "restart", error: "SECRET_DIAGNOSTIC" }, status: "Cancelled", note: "Task cancelled: Gateway restart." },
     { data: { aborted: true, stopReason: "superseded" }, status: "Cancelled", note: "Task cancelled: replaced by a newer session writer." },
     { data: { aborted: true, stopReason: "shutdown" }, status: "Cancelled", note: "Task cancelled; reason unavailable." },
     { data: { aborted: true, stopReason: "timeout", status: "timed_out", timeoutPhase: "provider" }, status: "Failed", note: "Task failed: the run timed out." },
     { data: { aborted: true, timeoutPhase: "tool_execution" }, status: "Failed", note: "Task failed: the run timed out." },
+    { data: { phase: "error", error: "SECRET_DIAGNOSTIC" }, status: "Failed", note: "Task failed during the agent run. Further details are unavailable." },
   ])("explains only evidenced parent termination: $note ($data)", async ({ data, status, note }) => {
     const request = vi.fn<MattermostClient["request"]>(async () => ({ id: "card" }) as never);
     const card = createMattermostTaskProgressCard({

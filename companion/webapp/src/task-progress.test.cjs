@@ -81,6 +81,17 @@ test('child-only cards have no Plan section and aggregate counts update beyond v
     assert.equal(readCard(post), null);
 });
 
+test('shows the failure explanation on a child-only card', () => {
+    const post = makePost('failed');
+    post.props.openclaw_mattermost.kind = 'subagent_progress';
+    const card = post.props.openclaw_task_progress;
+    card.steps = [];
+    card.explanation = 'Task failed: a subagent run failed.';
+    const tree = renderCard(React, post, (value) => value);
+    assert.match(text(tree), /Task failed: a subagent run failed\./);
+    assert.equal(nodes(tree, (n) => n.tag === 'h4' && text(n) === 'Plan').length, 0);
+});
+
 test('honors restart recovery terminal-only edits without using stale active status', () => {
     for (const status of ['Failed', 'Cancelled', 'Incomplete', 'Completed']) {
         const post = makePost();

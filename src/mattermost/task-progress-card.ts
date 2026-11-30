@@ -15,6 +15,8 @@ const MAX_STEP_CHARS = 240;
 const MAX_RENDERED_WORK_SESSIONS = 5;
 const MAX_WORK_LABEL_CHARS = 120;
 const MAX_WORK_PROGRESS_CHARS = 240;
+const RUN_TIMEOUT_NOTE = "Task failed: the run timed out.";
+const SUBTASK_FAILURE_NOTE = "Task failed: a subagent run failed.";
 
 export type MattermostTaskProgressPlan = {
   phase?: string;
@@ -107,7 +109,8 @@ function readLifecycleTerminal(data: Record<string, unknown>) {
   // A watchdog can abort execution mechanically. Its explicit timeout fact
   // must survive that flag rather than being presented as a cancellation.
   return isLifecycleTimeout(data) ? "failed" as const
-    : data.aborted === true ? "cancelled" as const
+    : data.aborted === true || data.stopReason === "restart" || data.stopReason === "superseded"
+      ? "cancelled" as const
       : data.phase === "error" || data.error != null ? "failed" as const
         : data.status === "cancelled" ? "cancelled" as const
           : isMattermostTaskProgressYieldedWaiting(data) ? "yielded" as const : "completed" as const;
@@ -556,6 +559,9 @@ export function createMattermostTaskProgressCard(params: {
       ...latestSnapshot,
       revision: ++nextRevision,
       status: terminalStatus ?? "in_progress",
+      terminalNote: terminalStatus === "failed" && parentTerminalStatus !== "failed"
+        ? SUBTASK_FAILURE_NOTE
+        : terminalStatus && terminalStatus === parentTerminalStatus ? latestSnapshot.terminalNote : undefined,
       workSessions: listWorkSessions(),
     };
     const publication = schedulePublish();
@@ -691,7 +697,7 @@ export function createMattermostTaskProgressCard(params: {
           if (lifecycleTerminal !== "failed" && lifecycleTerminal !== "cancelled") {
             lifecycleTerminal = terminal;
             lifecycleTerminalNote = terminal === "cancelled" ? cancellationNote(event.data.stopReason)
-              : isLifecycleTimeout(event.data) ? "Task failed: the run timed out." : undefined;
+              : isLifecycleTimeout(event.data) ? RUN_TIMEOUT_NOTE : undefined;
           }
         }
       }
@@ -854,6 +860,7 @@ export function createMattermostTaskProgressCard(params: {
       settleBeforeResultPost(true),
     finish: async (result: {
       outcome?: "completed" | "failed" | "cancelled";
+      dispatchFailure?: "restart" | "dispatch";
       deliveryFailed?: boolean;
       execContinuationPending?: boolean;
       isCurrent?: () => boolean;
@@ -870,10 +877,12 @@ export function createMattermostTaskProgressCard(params: {
         result.outcome === "completed" || lifecycleTerminal === "completed" ||
         result.execContinuationPending === false &&
         (parentTerminalStatus === "completed" || parentTerminalStatus === "incomplete");
+      const cancelledByRestart =
+        result.dispatchFailure === "restart" && lifecycleTerminalNote !== RUN_TIMEOUT_NOTE;
       parentTerminalStatus =
-        lifecycleTerminal === "cancelled" || result.outcome === "cancelled"
+        cancelledByRestart || lifecycleTerminal === "cancelled" || result.outcome === "cancelled"
           ? "cancelled"
-          : result.deliveryFailed || result.outcome === "failed" || lifecycleTerminal === "failed"
+          : result.dispatchFailure || result.deliveryFailed || result.outcome === "failed" || lifecycleTerminal === "failed"
             ? "failed"
             : lifecycleTerminal === "yielded"
               ? undefined
@@ -883,13 +892,23 @@ export function createMattermostTaskProgressCard(params: {
                 : "completed"
               : undefined;
       const status = resolveTerminalStatus();
+      let terminalNote: string | undefined;
+      if (status === "cancelled") {
+        terminalNote = cancelledByRestart ? cancellationNote("restart")
+          : lifecycleTerminal === "cancelled" ? lifecycleTerminalNote : cancellationNote(undefined);
+      } else if (status === "failed") {
+        terminalNote = parentTerminalStatus !== "failed" ? SUBTASK_FAILURE_NOTE
+          : lifecycleTerminalNote === RUN_TIMEOUT_NOTE ? RUN_TIMEOUT_NOTE
+            : result.dispatchFailure ? "Task failed while OpenClaw was processing the turn."
+              : result.outcome === "failed" || lifecycleTerminal === "failed"
+                ? "Task failed during the agent run. Further details are unavailable."
+                : "Task failed: Mattermost could not publish a reply.";
+      }
       latestSnapshot = {
         ...latestSnapshot,
         revision: ++nextRevision,
         status: status ?? "in_progress",
-        terminalNote: status === "cancelled"
-          ? lifecycleTerminalNote ?? cancellationNote(undefined)
-          : status === "failed" ? lifecycleTerminalNote : undefined,
+        terminalNote,
         workSessions: listWorkSessions(),
       };
       await schedulePublish(result.isCurrent);
