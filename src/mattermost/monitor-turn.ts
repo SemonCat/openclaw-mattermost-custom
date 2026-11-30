@@ -57,7 +57,7 @@ import {
   type MattermostTurnReactionGateFacts,
 } from "./monitor-turn-reactions.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
-import { buildMattermostPostIdentityProps } from "./post-identity.js";
+import { buildMattermostPostIdentityProps, findMattermostManualRestartTask } from "./post-identity.js";
 import { restoreMattermostTaskMessage } from "./task-progress-projection.js";
 import { deliverMattermostReplyPayload, joinMattermostVisibleContent } from "./reply-delivery.js";
 import type { HistoryEntry, ReplyPayload } from "./runtime-api.js";
@@ -175,6 +175,12 @@ export async function dispatchMattermostInboundTurn(
     log: monitor.logVerboseMessage,
   });
   reactions.startIngressReceipt();
+  const restartTask = rawText === "繼續" && (ctxPayload.MessageSids?.length ?? 0) < 2
+    ? await findMattermostManualRestartTask({
+        client, botUserId, source: post, senderId, channelId, threadId: effectiveReplyToId,
+        accountId: account.accountId, agentId: route.agentId, log: monitor.logVerboseMessage,
+      })
+    : undefined;
   const {
     deliveryBarrier,
     replyOptions,
@@ -242,6 +248,7 @@ export async function dispatchMattermostInboundTurn(
       continuationOwner = monitor.taskCardContinuation.register({
         agentId: route.agentId, sessionId: entry.sessionId,
         sessionKey: thread.sessionKey, initialRunId, card: taskProgressCard,
+        ...(restartTask ? { initialMattermostSource: { postId: post.id, senderId } } : {}),
       });
       continuationRegistered = true;
     } catch (error: unknown) {
@@ -1047,8 +1054,12 @@ export async function dispatchMattermostInboundTurn(
                 onAgentRunStart: (runId) => {
                   hasStartedWork = true;
                   reactions.noteRunStart(runId);
+                  if (!initialRunId && restartTask) {
+                    taskProgressCard.adoptRestartCancelledTask(restartTask);
+                  }
                   initialRunId ??= runId;
                   taskProgressCard.noteRunStart(runId);
+                  if (restartTask) registerContinuation();
                 },
                 onVisibleWorkSessions: async (sessions, creation) => {
                   hasStartedWork = true;

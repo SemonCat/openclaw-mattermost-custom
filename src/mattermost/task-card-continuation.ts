@@ -93,6 +93,7 @@ type Owner = {
   sessionKey: string;
   card: Card;
   initialRunId: string;
+  initialMattermostSource?: { postId: string; senderId: string };
   ready: boolean;
   active: boolean;
   seq: number;
@@ -423,8 +424,15 @@ export function createMattermostTaskCardContinuation(params: {
       retire(owner);
       return;
     }
+    const message = record(update.message);
+    if (owner.initialMattermostSource && message?.role === "user") {
+      const metadata = record(message.__openclaw);
+      const transport = record(metadata?.transport);
+      if (transport?.channel === "mattermost" &&
+          transport.messageId === owner.initialMattermostSource.postId &&
+          metadata?.senderId === owner.initialMattermostSource.senderId) return;
+    }
     if (owner.releasing) {
-      const message = record(update.message);
       const provenance = record(message?.provenance);
       if (message?.role === "user" && (provenance?.kind !== "inter_session" ||
           provenance.sourceChannel !== "internal" || provenance.sourceTool !== "subagent_settle" ||
@@ -434,7 +442,6 @@ export function createMattermostTaskCardContinuation(params: {
     }
     if (!owner.ready) {
       // User input retires immediately, even while original provider writes are pending.
-      const message = record(update.message);
       if (message?.role === "user") {
         const provenance = record(message.provenance);
         if (owner.nativeProjection && isAutomaticInput(message)) {
@@ -516,7 +523,8 @@ export function createMattermostTaskCardContinuation(params: {
       if (owner) fenceInput(owner);
     },
     register: (input: { agentId: string; sessionId: string; sessionKey: string;
-      initialRunId: string; card: Card; adoptedDraft?: Draft }) => {
+      initialRunId: string; card: Card; adoptedDraft?: Draft;
+      initialMattermostSource?: { postId: string; senderId: string } }) => {
       const previous = owners.get(input.sessionKey);
       if (previous) retire(previous);
       if (stopped) return undefined;

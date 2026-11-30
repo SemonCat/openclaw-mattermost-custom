@@ -929,6 +929,17 @@ failure, reply delivery failure, or failed subagent. Explicit timeout facts take
 precedence over a mechanical abort. These notes use the existing Markdown and
 explanation payload. Raw exceptions and arbitrary reason text stay out of the card.
 
+A standalone `繼續` reply can resume a task card cancelled by a Gateway restart.
+The sender must match the thread root author and the nearest ordinary input
+before the card. The plugin checks up to 30 posts before the reply and considers
+the single newest bot-owned task card for the exact route. It requires the
+structured restart cancellation on that card and enough history to verify its
+requester. Later ordinary input closes that path unless it is another standalone
+`繼續` from the same sender. An admitted run updates the original post with its
+checklist, new subagents, and terminal status. An empty yield keeps the card
+cancelled so a later explicit reply can retry. A host receipt for pending exec
+work keeps the resumed card active and lets the existing exec continuation settle it.
+
 A native automatic parent continuation can update that same card when committed
 transcript provenance identifies `subagent_settle` from a child recorded by the
 original task, with the exact parent session incarnation and a committed successor
@@ -946,9 +957,10 @@ Without host-adopted custody, new inbound or Web UI input retires continuation
 ownership. Session reset, failure/cancellation, or account stop also retires it.
 Ownership is in memory with a 24-hour absolute lifetime, at most 100 retained tasks,
 and a bounded 32-row successor buffer; ordinary original-run transcript volume does
-not consume that buffer. Existing cards and ownership lost on restart are not adopted,
-and a continuation never creates a card for an unadmitted turn or an accepted post with
-no usable identity. Final answers keep their separate delivery path.
+not consume that buffer. Automatic parent continuation uses the existing
+process-local ownership. A continuation never creates a card for an unadmitted
+turn or an accepted post with no usable identity. Final answers keep their
+separate delivery path.
 Automatic `sessions_send` notifications and runtime notices (`internal_system`,
 with no source tool or `exec`) retain observation of the unfinished session card.
 They clear prior run correlation and do not themselves reopen, edit, or finish

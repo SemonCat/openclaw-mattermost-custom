@@ -89,6 +89,21 @@ function fixture(
         return post as T;
       }
       const id = path.split("/")[2]!;
+      if (path.split("?")[0]?.endsWith("/thread")) {
+        const query = new URL(path, "https://mattermost.example.invalid").searchParams;
+        const before = Number(query.get("fromCreateAt"));
+        const limit = Number(query.get("perPage"));
+        const replies = [...posts.values()]
+          .filter((post) => post.root_id === id && (post.create_at ?? 0) < before)
+          .sort((left, right) => (right.create_at ?? 0) - (left.create_at ?? 0));
+        const thread = [posts.get(id), ...replies.slice(0, limit - 1)]
+          .filter((post): post is MattermostPost => post !== undefined);
+        return {
+          order: thread.map((post) => post.id),
+          posts: Object.fromEntries(thread.map((post) => [post.id, post])),
+          has_next: replies.length >= limit,
+        } as T;
+      }
       const post = posts.get(id);
       if (path.endsWith("/patch") && post) {
         Object.assign(post, body);
@@ -195,21 +210,24 @@ function fixture(
   const run = async (
     next: Script,
     turnAdoptionLifecycle?: Parameters<typeof dispatchMattermostInboundTurn>[1]["turnAdoptionLifecycle"],
+    inbound?: MattermostPost,
   ) => {
     script = next;
+    const post = inbound ?? { id: "source-post", channel_id: "channel-1", user_id: "user-1" };
+    const rawText = post.message ?? "test";
     const eventPlan = await buildMattermostEventPlan(monitor, {
       channelId: "channel-1",
-      senderId: "user-1",
-      postId: "source-post",
+      senderId: post.user_id ?? "user-1",
+      postId: post.id,
       threadRootId: threadRootId ?? undefined,
       dropLabel: "test",
     });
     if (!eventPlan) throw new Error("expected an accepted event plan");
     await dispatchMattermostInboundTurn(monitor, {
       eventPlan,
-      post: { id: "source-post", channel_id: "channel-1", user_id: "user-1" },
-      rawText: "test",
-      ctxPayload: eventPlan.finalizeContext({ Body: "test", RawBody: "test" }),
+      post,
+      rawText,
+      ctxPayload: eventPlan.finalizeContext({ Body: rawText, RawBody: rawText }),
       channelHistories: new Map(),
       historyKey: null,
       historyLimit: 0,
@@ -229,6 +247,39 @@ function fixture(
   };
   return { run, final, calls, posts, monitor,
     offerProgressDraft: (offer: NonNullable<typeof progressOffer>) => { progressOffer = offer; } };
+}
+
+function seedRestartCancelledCard(f: ReturnType<typeof fixture>, earlierReplies = 0): MattermostPost {
+  const now = Date.now();
+  f.posts.set("thread-1", {
+    id: "thread-1", channel_id: "channel-1", user_id: "user-1", create_at: now - 240_000,
+  });
+  for (let index = 0; index < earlierReplies; index += 1) {
+    const id = `older-${index}`;
+    f.posts.set(id, {
+      id, channel_id: "channel-1", root_id: "thread-1", user_id: "user-2",
+      create_at: now - 200_000 + index, message: "Earlier discussion",
+    });
+  }
+  f.posts.set("original-input", {
+    id: "original-input", channel_id: "channel-1", root_id: "thread-1", user_id: "user-1",
+    create_at: now - 105_000, message: "Please verify this.",
+  });
+  const message = "#### Task progress · Cancelled\nCheck verification.\n\nTask cancelled: Gateway restart.\n\n##### Plan\n- [x] Inspect\n- [ ] **Verify**";
+  f.posts.set("original-card", {
+    id: "original-card", channel_id: "channel-1", root_id: "thread-1", user_id: "bot",
+    create_at: now - 90_000, update_at: now - 60_000, message,
+    props: {
+      openclaw_mattermost: { version: 1, kind: "task_progress", accountId: "default",
+        agentId: "main", channelId: "channel-1", threadId: "thread-1" },
+      openclaw_task_progress: { version: 1, status: "cancelled", source_message: message,
+        explanation: "Check verification.\n\nTask cancelled: Gateway restart.",
+        steps: [{ step: "Inspect", status: "completed" }, { step: "Verify", status: "in_progress" }],
+        work_sessions: [] },
+    },
+  });
+  return { id: "resume-post", channel_id: "channel-1", root_id: "thread-1", user_id: "user-1",
+    create_at: now, message: "繼續" };
 }
 
 describe("Mattermost monitor streaming boundaries", () => {
@@ -1245,6 +1296,195 @@ describe("Mattermost monitor streaming boundaries", () => {
     expect(f.calls.filter((call) => call.method === "DELETE")).toEqual([
       expect.objectContaining({ path: "/posts/post-2" }),
     ]);
+  });
+
+  it("updates the same restart-cancelled post with resumed plan, subagent and terminal status", async () => {
+    vi.useFakeTimers();
+    const f = fixture("partial");
+    const inbound = seedRestartCancelledCard(f, 431);
+    await f.run(async (params) => {
+      params.replyOptions?.onAgentRunStart?.("resume-run");
+      await params.replyOptions?.onPlanUpdate?.({
+        steps: [
+          { step: "Inspect", status: "completed" },
+          { step: "Verify", status: "completed" },
+        ],
+      });
+      await params.replyOptions?.onVisibleWorkSessions?.([{
+        sessionKey: "agent:main:subagent:validation", label: "Validation", status: "running",
+      }]);
+      await params.replyOptions?.onVisibleWorkSessions?.([{
+        sessionKey: "agent:main:subagent:validation", label: "Validation", status: "done",
+      }]);
+      await params.replyOptions?.onPartialReply?.({ text: "Verified." });
+      await vi.advanceTimersByTimeAsync(1200);
+      await f.final(params, "Verified.");
+    }, undefined, inbound);
+
+    const writes = f.calls.filter((call) => call.path === "/posts/original-card/patch");
+    expect(writes.map((call) => call.body.props)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ openclaw_task_progress: expect.objectContaining({
+        status: "in_progress",
+        steps: [{ step: "Inspect", status: "completed" }, { step: "Verify", status: "completed" }],
+      }) }),
+      expect.objectContaining({ openclaw_task_progress: expect.objectContaining({
+        work_sessions: [expect.objectContaining({ label: "Validation", status: "running" })],
+      }) }),
+    ]));
+    expect(f.posts.get("original-card")?.props?.openclaw_task_progress).toMatchObject({
+      status: "completed",
+      work_sessions: [expect.objectContaining({ label: "Validation", status: "completed" })],
+    });
+    const creates = f.calls.filter((call) => call.path === "/posts" && call.method === "POST");
+    expect(creates).toHaveLength(1);
+    expect(f.calls.indexOf(writes[0]!)).toBeLessThan(f.calls.indexOf(creates[0]!));
+    expect(f.posts.get("post-1")).toMatchObject({
+      message: "Verified.",
+      props: { openclaw_mattermost: { kind: "turn_result" } },
+    });
+    expect(normalSend).not.toHaveBeenCalled();
+    expect(f.calls).toContainEqual(expect.objectContaining({
+      path: `/posts/thread-1/thread?perPage=31&direction=up&fromCreateAt=${inbound.create_at}`,
+    }));
+  });
+
+  it.each(["ordinary input", "different requester", "newer task", "intervening task without a card",
+    "truncated before requester"])(
+    "keeps a new task separate from a restart-cancelled card for %s",
+    async (scenario) => {
+      const f = fixture("off");
+      const inbound = seedRestartCancelledCard(f);
+      const original = f.posts.get("original-card")!;
+      const originalMessage = original.message;
+      if (scenario === "ordinary input") inbound.message = "Please tackle a new task.";
+      if (scenario === "different requester") f.posts.get("original-input")!.user_id = "user-2";
+      if (scenario === "newer task") {
+        f.posts.set("newer-card", {
+          ...original, id: "newer-card", create_at: inbound.create_at! - 1000,
+          message: "#### Task progress · Completed",
+        });
+      }
+      if (scenario === "intervening task without a card") {
+        f.posts.set("new-input", {
+          ...inbound, id: "new-input", create_at: inbound.create_at! - 1000,
+          message: "Check the release calendar.",
+        });
+      }
+      if (scenario === "truncated before requester") {
+        for (let index = 0; index < 28; index += 1) {
+          const id = `later-${index}`;
+          f.posts.set(id, { ...inbound, id, create_at: inbound.create_at! - 500 + index });
+        }
+        f.posts.set("older-discussion", {
+          ...inbound, id: "older-discussion", create_at: inbound.create_at! - 150_000,
+        });
+      }
+      await f.run(async (params) => {
+        params.replyOptions?.onAgentRunStart?.("new-run");
+        await params.replyOptions?.onPlanUpdate?.({
+          steps: [{ step: "New work", status: "completed" }],
+        });
+      }, undefined, inbound);
+
+      expect(f.posts.get("original-card")?.message).toBe(originalMessage);
+      expect(f.posts.get("post-1")?.message).toContain("- [x] New work");
+      expect(f.calls.some((call) => call.path === "/posts/original-card/patch")).toBe(false);
+      if (scenario === "ordinary input") {
+        expect(f.calls.some((call) => call.path.startsWith("/posts/thread-1/thread?"))).toBe(false);
+      }
+    },
+  );
+
+  it.each([true, false])("handles a resumed run that yields without a plan (exec receipt: %s)", async (hasReceipt) => {
+    const f = fixture("off");
+    const inbound = seedRestartCancelledCard(f);
+    const target = {
+      agentId: "main", sessionId: "test-session",
+      sessionKey: "agent:main:mattermost:channel:channel-1:thread:thread-1",
+    };
+    const runId = "resumed-run";
+    type Events = MattermostMonitorContext["core"]["events"];
+    const transcriptListeners = new Set<Parameters<Events["onSessionTranscriptUpdate"]>[0]>();
+    const lifecycleListeners = new Set<Parameters<Events["onAgentEvent"]>[0]>();
+    const exec = Promise.withResolvers<"completed">();
+    const getPendingExecContinuations = vi.fn((scope: typeof target & { runId: string }) =>
+      hasReceipt && scope.runId === runId ? [exec.promise] : []);
+    const events = {
+      getPendingExecContinuations,
+      onSessionTranscriptUpdate: (listener: Parameters<Events["onSessionTranscriptUpdate"]>[0]) => {
+        transcriptListeners.add(listener);
+        return () => { transcriptListeners.delete(listener); };
+      },
+      onAgentEvent: (listener: Parameters<Events["onAgentEvent"]>[0]) => {
+        lifecycleListeners.add(listener);
+        return () => { lifecycleListeners.delete(listener); };
+      },
+    } as Events;
+    f.monitor.core.events = events;
+    const continuation = createMattermostTaskCardContinuation({ events, log: vi.fn() });
+    f.monitor.taskCardContinuation = continuation;
+    let sequence = 0;
+    const transcript = (message: unknown, committedRunId?: string) => {
+      for (const listener of transcriptListeners) {
+        listener({ target, messageSeq: ++sequence, message, runId: committedRunId });
+      }
+    };
+    const end = (runId: string, data: Record<string, unknown>) => {
+      for (const listener of lifecycleListeners) {
+        listener({ ...target, runId, stream: "lifecycle", data: { phase: "end", ...data } });
+      }
+    };
+    try {
+      await f.run(async (params) => {
+        params.replyOptions?.onAgentRunStart?.(runId);
+        transcript({ role: "user", __openclaw: {
+          senderId: "user-1", transport: { channel: "mattermost", messageId: inbound.id },
+        } });
+        end(runId, { yielded: true, livenessState: "paused", stopReason: "end_turn" });
+      }, undefined, inbound);
+      expect(getPendingExecContinuations).toHaveBeenCalledWith({ ...target, runId });
+      if (hasReceipt) {
+        expect(f.posts.get("original-card")?.message).toContain("Task progress · In progress");
+        expect(f.posts.get("original-card")?.message).toContain("- [ ] **Verify**");
+        transcript({ role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId } });
+        transcript({ role: "custom", customType: "openclaw.nested-tool.v1",
+          details: { runId: "wake-run", toolName: "progress_card", isError: false,
+            input: { plan: [{ step: "Verify", status: "completed" }] },
+            result: { details: { revision: 2 } } },
+        });
+        transcript({ role: "assistant", stopReason: "stop", content: [] }, "wake-run");
+        end("wake-run", { stopReason: "stop" });
+        exec.resolve("completed");
+        await vi.waitFor(() => {
+          expect(f.posts.get("original-card")?.message).toContain("Task progress · Completed");
+        });
+      } else {
+        transcript({ role: "user", provenance: { kind: "internal_system" } });
+        transcript({ role: "custom", customType: "openclaw.nested-tool.v1",
+          details: { runId: "unbound-run", toolName: "progress_card", isError: false,
+            input: { plan: [{ step: "Unrelated work", status: "completed" }] },
+            result: { details: { revision: 2 } } },
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(f.calls.some((call) => call.path === "/posts/original-card/patch")).toBe(false);
+        expect(f.posts.get("original-card")?.message).toContain("Task progress · Cancelled");
+        f.posts.set(inbound.id, inbound);
+        await f.run(async (params) => {
+          params.replyOptions?.onAgentRunStart?.("next-resume");
+          await params.replyOptions?.onVisibleWorkSessions?.([{
+            sessionKey: "agent:main:subagent:check", label: "Check", status: "done",
+          }]);
+        }, undefined, { ...inbound, id: "second-resume", create_at: inbound.create_at! + 1000 });
+        expect(f.posts.get("original-card")?.message).toContain("Task progress · Incomplete");
+        expect(f.posts.get("original-card")?.message).toContain("- [ ] **Verify**");
+        expect(f.posts.get("original-card")?.props?.openclaw_task_progress).toMatchObject({
+          work_sessions: [expect.objectContaining({ label: "Check", status: "completed" })],
+        });
+      }
+      expect(f.calls.filter((call) => call.path === "/posts" && call.method === "POST")).toEqual([]);
+    } finally {
+      continuation.stop();
+    }
   });
 
   it("records a final reply delivery failure on the existing task card", async () => {

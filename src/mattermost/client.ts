@@ -590,13 +590,20 @@ export async function fetchMattermostPost(
 export async function fetchMattermostPostThread(
   client: MattermostClient,
   rootPostId: string,
-  options: { limit?: number } = {},
+  options: { limit?: number; beforeCreateAt?: number } = {},
 ): Promise<{ messages: MattermostPost[]; hasMore: boolean }> {
   if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit <= 0)) {
     throw new Error("Mattermost thread limit must be a positive integer.");
   }
   const limit = Math.min(options.limit ?? 50, 100);
   const query = new URLSearchParams({ perPage: String(limit + 1) });
+  if (options.beforeCreateAt !== undefined) {
+    if (!Number.isSafeInteger(options.beforeCreateAt) || options.beforeCreateAt <= 0) {
+      throw new Error("Mattermost thread timestamp must be a positive integer.");
+    }
+    query.set("direction", "up");
+    query.set("fromCreateAt", String(options.beforeCreateAt));
+  }
   const response = await client.request<unknown>(
     `/posts/${encodeURIComponent(rootPostId)}/thread?${query.toString()}`,
   );
@@ -612,7 +619,8 @@ export async function fetchMattermostPostThread(
     hasMore:
       parsed.data.order.length > limit ||
       Boolean(parsed.data.next_post_id) ||
-      Boolean(parsed.data.prev_post_id),
+      Boolean(parsed.data.prev_post_id) ||
+      parsed.data.has_next === true,
   };
 }
 

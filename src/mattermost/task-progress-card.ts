@@ -6,6 +6,7 @@ import {
   createMattermostPost,
   updateMattermostPost,
   type MattermostClient,
+  type MattermostPost,
 } from "./client.js";
 
 const MAX_CREATE_ATTEMPTS = 2;
@@ -17,6 +18,7 @@ const MAX_WORK_LABEL_CHARS = 120;
 const MAX_WORK_PROGRESS_CHARS = 240;
 const RUN_TIMEOUT_NOTE = "Task failed: the run timed out.";
 const SUBTASK_FAILURE_NOTE = "Task failed: a subagent run failed.";
+const RESTART_CANCELLATION_NOTE = "Task cancelled: Gateway restart.";
 
 export type MattermostTaskProgressPlan = {
   phase?: string;
@@ -63,6 +65,11 @@ type MattermostTaskProgressSnapshot = {
   workSessions?: MattermostTaskProgressWorkSession[];
   status: MattermostTaskProgressStatus;
   terminalNote?: string;
+};
+
+type RestartCancelledTask = {
+  postId: string;
+  plan: Pick<MattermostTaskProgressSnapshot, "hasPlan" | "steps" | "title" | "explanation">;
 };
 
 type MattermostTaskProgressWorkSessionStatus =
@@ -119,7 +126,7 @@ function readLifecycleTerminal(data: Record<string, unknown>) {
 function cancellationNote(stopReason: unknown): string {
   // Only host-owned stable codes cross into the card, never exception text,
   // signal.reason, arbitrary reason strings, or a guessed user intention.
-  if (stopReason === "restart") return "Task cancelled: Gateway restart.";
+  if (stopReason === "restart") return RESTART_CANCELLATION_NOTE;
   if (stopReason === "superseded") return "Task cancelled: replaced by a newer session writer.";
   return "Task cancelled; reason unavailable.";
 }
@@ -361,6 +368,37 @@ export function renderMattermostTaskProgressCard(
     }
   }
   return lines.join("\n");
+}
+
+export function readMattermostRestartCancelledTask(
+  post: MattermostPost,
+  hasPlan: boolean,
+): RestartCancelledTask | undefined {
+  const card = post.props?.openclaw_task_progress as Record<string, unknown> | undefined;
+  const explanation = card?.explanation;
+  if (card?.version !== 1 || card.status !== "cancelled" || card.source_message !== post.message ||
+      !post.message?.startsWith("#### Task progress · Cancelled\n") ||
+      typeof explanation !== "string" ||
+      (explanation !== RESTART_CANCELLATION_NOTE && !explanation.endsWith(`\n\n${RESTART_CANCELLATION_NOTE}`)) ||
+      !Array.isArray(card.steps) || card.steps.length > MAX_PLAN_STEPS ||
+      (!hasPlan && card.steps.length > 0)) return undefined;
+  const steps: AgentPlanStep[] = [];
+  for (const entry of card.steps) {
+    if (!entry || typeof entry.step !== "string" ||
+        (entry.status !== "pending" && entry.status !== "in_progress" && entry.status !== "completed")) {
+      return undefined;
+    }
+    steps.push({ step: entry.step, status: entry.status });
+  }
+  return {
+    postId: post.id,
+    plan: {
+      hasPlan,
+      title: typeof card.title === "string" ? normalizeTitle(card.title) : undefined,
+      explanation: normalizeExplanation(explanation.slice(0, -RESTART_CANCELLATION_NOTE.length)),
+      steps: normalizeSteps(steps),
+    },
+  };
 }
 
 export function createMattermostTaskProgressCard(params: {
@@ -619,7 +657,7 @@ export function createMattermostTaskProgressCard(params: {
       if (!execContinuationPending) lifecycleTerminal = "yielded";
       parentTerminalStatus = undefined;
     },
-    canContinue: () => Boolean(taskPostId && latestSnapshot &&
+    canContinue: () => Boolean(taskPostId && latestSnapshot && latestSnapshot.revision > 0 &&
       parentTerminalStatus !== "failed" && parentTerminalStatus !== "cancelled" &&
       latestSnapshot.status !== "failed" && latestSnapshot.status !== "cancelled" &&
       (execContinuationPending || lifecycleTerminal === "yielded" ||
@@ -684,6 +722,11 @@ export function createMattermostTaskProgressCard(params: {
       activeRunId = runId;
       lifecycleTerminal = undefined;
       lifecycleTerminalNote = undefined;
+    },
+    adoptRestartCancelledTask: (task: RestartCancelledTask) => {
+      if (taskPostId || latestSnapshot || parentFinished) return;
+      taskPostId = task.postId;
+      latestSnapshot = { ...task.plan, revision: 0, status: "in_progress" };
     },
     noteAgentEvent: (event: MattermostTaskProgressAgentEvent) => {
       if (
@@ -870,6 +913,12 @@ export function createMattermostTaskProgressCard(params: {
       parentFinished = true;
       if (!latestSnapshot) {
         await writeTail;
+        settle();
+        return;
+      }
+      if (latestSnapshot.revision === 0 && lifecycleTerminal === "yielded" && !execContinuationPending &&
+          !result.dispatchFailure && !result.deliveryFailed && result.outcome !== "failed" &&
+          result.outcome !== "cancelled") {
         settle();
         return;
       }
