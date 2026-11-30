@@ -1865,6 +1865,7 @@ describe("mattermost inbound user posts", () => {
             agentId: "main",
             channelId: "chan-1",
             threadId: "thread-root-1",
+            requester: { postId: "post-durable-plan", senderId: "user-1" },
           },
           openclaw_task_progress: expect.objectContaining({
             version: 1,
