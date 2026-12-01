@@ -411,16 +411,16 @@ describe("buildButtonProps attachments", () => {
         flow: "horizontal",
         gap: "small",
         content: [
-          { type: "button", text: "Approve", style: "primary", action_id: "approvebuild" },
+          { type: "button", text: "Approve", style: "primary", action_id: "approvebuildx0" },
         ],
       },
     ]);
     expect(props?.mm_blocks_actions).toMatchObject({
-      approvebuild: {
+      approvebuildx0: {
         type: "external",
         url: "https://gateway.example.com/mattermost/interactions/acct",
         context: {
-          action_id: "approvebuild",
+          action_id: "approvebuildx0",
           __openclaw_channel_id: "chan-1",
           _token: expect.stringMatching(/^[0-9a-f]{64}$/),
         },
@@ -448,17 +448,43 @@ describe("buildButtonProps attachments", () => {
     expect(action.integration.context["_token"]).toMatch(/^[0-9a-f]{64}$/);
   });
 
-  it("includes sanitized action_id in integration context", () => {
-    const result = buildButtonAttachmentsForTest({
-      callbackUrl: "http://localhost:18789/cb",
-      buttons: [{ id: "my_action", name: "Do It" }],
-    });
+  it.each(["legacy", "blocks"] as const)(
+    "gives %s controls distinct routable IDs and signs their original values",
+    (format) => {
+      const values = ["approve", "::刪除（確認）", "::Yes, do it!", "::yes?", "::yes!", "yesx3"];
+      const props = buildButtonProps({
+        callbackUrl: "http://localhost:18789/cb",
+        accountId: "acct",
+        channelId: "chan-1",
+        buttons: values.map((id) => ({
+          id,
+          name: id,
+          context: { callback_data: id, action_id: "old-action-id" },
+        })),
+        format,
+      });
+      const actions = format === "legacy"
+        ? requireActions(props?.attachments as ButtonAttachments).map(
+            ({ id, integration }) => ({ id, context: integration.context }),
+          )
+        : (props?.mm_blocks as Array<{ content: Array<{ action_id: string }> }>)[0].content.map(
+            ({ action_id: id }) => ({
+              id,
+              context: (props?.mm_blocks_actions as Record<string, { context: Record<string, unknown> }>)[id].context,
+            }),
+          );
 
-    const action = requireAction(result);
-    // sanitizeActionId strips hyphens and underscores (Mattermost routing bug #25747)
-    expect(action.integration.context.action_id).toBe("myaction");
-    expect(action.id).toBe("myaction");
-  });
+      expect(actions[0].id).toBe("approve");
+      expect(actions.at(-1)?.id).toBe("yesx3");
+      expect(new Set(actions.map(({ id }) => id)).size).toBe(values.length);
+      for (const [index, { id, context }] of actions.entries()) {
+        const { _token, ...signed } = context;
+        expect(id).toMatch(/^[A-Za-z0-9]+$/);
+        expect(signed).toMatchObject({ action_id: id, callback_data: values[index] });
+        expect(verifyInteractionToken(signed, _token as string, "acct")).toBe(true);
+      }
+    },
+  );
 
   it("merges custom context into integration context", () => {
     const result = buildButtonAttachmentsForTest({

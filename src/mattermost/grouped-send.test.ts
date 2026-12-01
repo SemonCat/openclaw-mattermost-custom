@@ -16,6 +16,7 @@ import { mattermostPlugin } from "../channel.js";
 import { setMattermostRuntime } from "../runtime.js";
 import { deliverMattermostReplyPayload } from "./reply-delivery.js";
 import { sendMessageMattermost } from "./send.js";
+import { MATTERMOST_LEGACY_TEXT_LIMIT } from "./text-limits.js";
 
 const channelId = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const rootId = "rrrrrrrrrrrrrrrrrrrrrrrrrr";
@@ -130,6 +131,39 @@ async function prepareAndSend(f: Parameters<Parameters<typeof fixture>[1]>[0], e
 }
 
 describe("one-post Mattermost attachment collections", () => {
+  it("keeps a Markdown link intact across the default file caption limit", async () => {
+    await fixture({ count: 1 }, async (f) => {
+      const sentence = "The finance team reviewed the totals and approved the revised figures. ";
+      const prose = sentence
+        .repeat(Math.ceil(MATTERMOST_LEGACY_TEXT_LIMIT / sentence.length))
+        .slice(0, MATTERMOST_LEGACY_TEXT_LIMIT - 20);
+      const prefix = prose.slice(0, prose.lastIndexOf(" "));
+      const link = "[the final quarterly budget workbook](https://reports.example.test/budget/april)";
+      const continuation = `${link} before signing.`;
+      const text = `${prefix} ${continuation}`;
+      const result = await mattermostPlugin.outbound!.sendPayload!({
+        cfg: f.cfg,
+        to: `channel:${channelId}`,
+        text,
+        payload: { text, mediaUrl: f.files[0] },
+        replyToId: rootId,
+        mediaLocalRoots: [f.directory],
+      });
+
+      expect(f.requests.map((request) => request.path)).toEqual([
+        "/api/v4/files",
+        "/api/v4/posts",
+        "/api/v4/posts",
+      ]);
+      const posts = f.requests.slice(1).map(({ body }) => JSON.parse(body));
+      expect(posts.map(({ message, root_id, file_ids }) => [message, root_id, file_ids])).toEqual([
+        [prefix, rootId, [fileId(1)]],
+        [continuation, rootId, undefined],
+      ]);
+      expect(listMessageReceiptPlatformIds(result.receipt)).toEqual(["post-1", "post-2"]);
+    });
+  });
+
   it.each([undefined, 2])("keeps single-file caption continuations and receipts in the source thread (failure %s)", async (postFailure) => {
     await fixture({ count: 1, textLimit: 8, postFailure }, async (f) => {
       const text = "abcdefgh ijklmnop qrstuvwx";

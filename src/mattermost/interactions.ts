@@ -346,6 +346,21 @@ type MattermostAttachment = {
   [key: string]: unknown;
 };
 
+function withMattermostActionIds<Button extends { id: string }>(buttons: Button[]): Button[] {
+  const reservedIds = new Set(buttons.map(({ id }) => id));
+  return buttons.map((button, index) => {
+    if (/^[A-Za-z0-9]+$/.test(button.id)) {
+      return button;
+    }
+    let id = `${button.id.replace(/[^A-Za-z0-9]/g, "").slice(0, 16)}x${index}`;
+    while (reservedIds.has(id)) {
+      id = `x${id}`;
+    }
+    reservedIds.add(id);
+    return { ...button, id };
+  });
+}
+
 /**
  * Build Mattermost `props.attachments` with interactive buttons.
  *
@@ -353,16 +368,6 @@ type MattermostAttachment = {
  * callback handler can verify the request originated from a legitimate
  * button click (Mattermost's recommended security pattern).
  */
-/**
- * Sanitize a button ID so Mattermost's action router can match it.
- * Mattermost uses the action ID in the URL path `/api/v4/posts/{id}/actions/{actionId}`
- * and IDs containing hyphens or underscores break the server-side routing.
- * See: https://github.com/mattermost/mattermost/issues/25747
- */
-function sanitizeActionId(id: string): string {
-  return id.replace(/[-_]/g, "");
-}
-
 export function buildButtonAttachments(params: {
   callbackUrl: string;
   accountId?: string;
@@ -376,15 +381,14 @@ export function buildButtonAttachments(params: {
   }>;
   text?: string;
 }): MattermostAttachment[] {
-  const actions: MattermostButton[] = params.buttons.map((btn) => {
-    const safeId = sanitizeActionId(btn.id);
+  const actions: MattermostButton[] = withMattermostActionIds(params.buttons).map((btn) => {
     const context: Record<string, unknown> = {
-      action_id: safeId,
       ...btn.context,
+      action_id: btn.id,
     };
     const token = generateInteractionToken(context, params.accountId);
     return {
-      id: safeId,
+      id: btn.id,
       type: btn.type ?? "button",
       ...(btn.options ? { options: btn.options.map(({ text, value }) => ({ text, value })) } : {}),
       name: btn.name,
@@ -503,9 +507,9 @@ export function buildButtonProps(params: {
 
   if (params.format === "blocks") {
     const mmBlocksActions: Record<string, unknown> = {};
-    const controls = buttons.map((button) => {
-      const actionId = sanitizeActionId(button.id);
-      const context = { action_id: actionId, ...button.context };
+    const controls = withMattermostActionIds(buttons).map((button) => {
+      const actionId = button.id;
+      const context = { ...button.context, action_id: actionId };
       mmBlocksActions[actionId] = {
         type: "external",
         url: params.callbackUrl,
