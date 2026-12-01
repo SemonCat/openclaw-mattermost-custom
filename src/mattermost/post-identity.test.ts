@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { MattermostClient, MattermostPost } from "./client.js";
 import {
   buildMattermostPostIdentityProps,
+  findMattermostAutomaticRestartTask,
   findMattermostRecoveryPostIdentity,
   hydrateMattermostRecoveryPostIdentity,
   renderMattermostRecoveredTaskTerminal,
@@ -26,6 +27,58 @@ function post(params: Partial<MattermostPost> & Pick<MattermostPost, "id">): Mat
 }
 
 describe("Mattermost durable post identity", () => {
+  it.each(["cancelled", "in_progress"] as const)(
+    "recovers only the bot-owned %s card for the authorized original request",
+    async (status) => {
+      const requester = { postId: "original-request", senderId: "requester" };
+      const source = post({ id: requester.postId, user_id: requester.senderId, create_at: 10 });
+      const makeCard = (id: string, scope = SCOPE, binding = requester, marker = "Gateway restart") => {
+        const heading = status === "in_progress" ? "In progress" : "Cancelled";
+        const explanation = status === "in_progress" ? "Saved plan" : `Saved plan\n\nTask cancelled: ${marker}.`;
+        const message = `#### Task progress · ${heading}\n\n${explanation}\n\n##### Plan\n- [ ] Verify`;
+        return post({ id, create_at: 20, message, props: {
+          ...buildMattermostPostIdentityProps("task_progress", scope, binding),
+          openclaw_task_progress: { version: 1, source_message: message, explanation, status,
+            steps: [{ step: "Verify", status: "pending" }], work_sessions: [] },
+        } });
+      };
+      const exact = makeCard("original-card");
+      const posts = [
+        makeCard("newer-foreign-request", SCOPE, { ...requester, postId: "other-request" }),
+        makeCard("foreign-sender", SCOPE, { ...requester, senderId: "other" }),
+        makeCard("foreign-account", { ...SCOPE, accountId: "other" }),
+        makeCard("foreign-agent", { ...SCOPE, agentId: "other" }),
+        makeCard("foreign-card-route", { ...SCOPE, threadId: "other" }),
+        { ...makeCard("foreign-post-route"), root_id: "other" },
+        { ...makeCard("foreign-bot"), user_id: "other" },
+        { ...makeCard("missing-channel"), channel_id: undefined },
+        { ...makeCard("deleted"), delete_at: 25 },
+        exact,
+      ];
+      const lookup = async (found = posts, original = source) => {
+        const request = vi.fn(async (path: string) => path === `/posts/${source.id}` ? original
+          : { order: found.map((entry) => entry.id), posts: Object.fromEntries(found.map((entry) => [entry.id, entry])) });
+        return await findMattermostAutomaticRestartTask({ ...SCOPE, to: `channel:${SCOPE.channelId}`, requester, botUserId: "bot-user",
+          client: { request } as unknown as MattermostClient, log: vi.fn() });
+      };
+      await expect(lookup()).resolves.toMatchObject({
+        postId: exact.id, plan: { explanation: "Saved plan", steps: [{ step: "Verify", status: "pending" }] },
+      });
+      await expect(lookup(posts.slice(0, -1))).resolves.toBeUndefined();
+      await expect(lookup([exact, { ...exact, id: "ambiguous-duplicate" }])).resolves.toBeUndefined();
+      if (status === "cancelled") {
+        await expect(lookup([makeCard("manually-cancelled", SCOPE, requester, "reason unavailable")]))
+          .resolves.toBeUndefined();
+      }
+      const projected = { ...exact, type: "custom_openclaw_task", message: exact.message.split("\n")[0],
+        props: { ...exact.props, openclaw_task_mobile: { version: 1, source_message: exact.message } } };
+      await expect(lookup([projected])).resolves.toMatchObject({ postId: exact.id });
+      await expect(lookup([{ ...projected, message: "Edited task" }])).resolves.toBeUndefined();
+      await expect(lookup(posts, { ...source, user_id: "other" })).resolves.toBeUndefined();
+      await expect(lookup(posts, { ...source, root_id: "other" })).resolves.toBeUndefined();
+    },
+  );
+
   it("prefers tagged in-progress task and result posts for the exact session", () => {
     const taskProps = buildMattermostPostIdentityProps("task_progress", SCOPE);
     const resultProps = buildMattermostPostIdentityProps("turn_result", SCOPE);

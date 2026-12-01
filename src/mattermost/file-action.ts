@@ -214,9 +214,12 @@ export async function downloadMattermostPostAttachment(
   const startedAt = deps.now();
   const deadline = startedAt + DOWNLOAD_TIMEOUT_MS;
   const remainingMs = () => Math.max(1, deadline - deps.now());
+  // The SDK retains this check and the request signal with the saved file until the
+  // caller accepts the result, so neither may revoke the read after it succeeded.
+  let accepted = false;
   const assertCurrent = () => {
     signal.throwIfAborted();
-    if (deps.now() >= deadline) {
+    if (!accepted && deps.now() >= deadline) {
       throw new DOMException("Mattermost attachment download exceeded its 10 second deadline.", "TimeoutError");
     }
     params.assertCurrent?.();
@@ -378,11 +381,15 @@ export async function downloadMattermostPostAttachment(
         reject(timeoutError);
       }, DOWNLOAD_TIMEOUT_MS);
     });
-    return await Promise.race([operation(), aborted, timeout]);
+    const result = await Promise.race([operation(), aborted, timeout]);
+    accepted = true;
+    return result;
   } finally {
     if (deadlineTimer !== undefined) {
       clearTimeout(deadlineTimer);
     }
-    controller.abort();
+    if (!accepted) {
+      controller.abort();
+    }
   }
 }

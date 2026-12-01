@@ -7,6 +7,7 @@ import {
   type MattermostRestartRecoveryRunUi,
 } from "./restart-recovery-progress.js";
 import { buildMattermostPostIdentityProps } from "./post-identity.js";
+import { createMattermostTaskCardContinuation } from "./task-card-continuation.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
 
 function createHarness() {
@@ -38,13 +39,143 @@ function createHarness() {
 
 describe("Mattermost restart recovery progress", () => {
   it.each([
-    { data: { phase: "end" }, heading: "Incomplete" },
-    { data: { phase: "end", stopReason: "restart" }, heading: "Cancelled" },
-    { data: { phase: "end", aborted: true }, heading: "Cancelled" },
-    { data: { phase: "end", stopReason: "timeout" }, heading: "Failed" },
-    { data: { phase: "error", reason: "cancelled" }, heading: "Cancelled" },
-    { data: { phase: "end", yielded: true, livenessState: "paused", stopReason: "end_turn" }, heading: undefined },
-  ])("recovers a child-only card with truthful terminal heading: $heading", async ({ data, heading }) => {
+    { status: "cancelled", fence: undefined, tool: "wrapped echo" },
+    { status: "in_progress", fence: undefined, tool: "wrapped echo" },
+    { status: "in_progress", fence: undefined, tool: "notes echo" },
+    { status: "in_progress", fence: undefined, tool: "changed plan" },
+    { status: "cancelled", fence: undefined, tool: "native" },
+    { status: "in_progress", fence: undefined, tool: "native" },
+    { status: "cancelled", fence: undefined, route: "bound" },
+    { status: "in_progress", fence: undefined, route: "direct" },
+    { status: "in_progress", fence: "direct peer", route: "direct" },
+    { status: "cancelled", fence: "account" },
+    { status: "cancelled", fence: "thread" },
+    { status: "cancelled", fence: "human input" },
+    { status: "in_progress", fence: "different incarnation" },
+  ] as const)(
+    "reattaches the $status card after restart with route=$route, tool=$tool and fence=$fence",
+    async ({ status, fence, route, tool }: { status: string; fence?: string; route?: string; tool?: string }) => {
+      type Events = MattermostMonitorContext["core"]["events"];
+      const agentListeners = new Set<Parameters<Events["onAgentEvent"]>[0]>();
+      const transcriptListeners = new Set<Parameters<Events["onSessionTranscriptUpdate"]>[0]>();
+      const events: Events = {
+        onAgentEvent: (listener) => { agentListeners.add(listener); return () => { agentListeners.delete(listener); }; },
+        onSessionTranscriptUpdate: (listener) => {
+          transcriptListeners.add(listener);
+          return () => { transcriptListeners.delete(listener); };
+        },
+      };
+      const scope = { agentId: "main", channelId: "chan-1", threadId: "root-1", accountId: "default" };
+      const target = { agentId: "main", sessionId: "incarnation",
+        sessionKey: route ? "agent:main:bound-session" : "agent:main:mattermost:channel:chan-1:thread:root-1" };
+      const requester = { postId: "request", senderId: "requester" };
+      const source = { id: requester.postId, user_id: requester.senderId, channel_id: scope.channelId,
+        root_id: scope.threadId, create_at: 1 };
+      const note = status === "cancelled" ? "Task cancelled: Gateway restart." : undefined;
+      const message = `#### Task progress · ${note ? "Cancelled" : "In progress"}\n\n${note ? `${note}\n\n` : ""}##### Plan\n- [ ] Verify`;
+      const card = { ...source, id: "original-card", user_id: "bot", create_at: 2, message, props: {
+        ...buildMattermostPostIdentityProps("task_progress", scope, requester),
+        openclaw_task_progress: { version: 1, source_message: message, status, explanation: note,
+          steps: [{ step: "Verify", status: "pending" }] },
+      } };
+      const decoy = { ...card, id: "unrelated-later-card", create_at: 3, props: { ...card.props,
+        ...buildMattermostPostIdentityProps("task_progress", scope, { ...requester, postId: "another-request" }) } };
+      const page = Promise.withResolvers<{ order: string[]; posts: Record<string, unknown> }>();
+      const request = vi.fn(async (path: string, init?: RequestInit) => {
+        if (init?.method === "PUT") return { ...card, ...JSON.parse(String(init.body)) };
+        if (path === "/channels/chan-1") {
+          return { id: "chan-1", type: "D", name: fence === "direct peer" ? "other__requester" : "bot__requester" };
+        }
+        return path === "/posts/request" ? source : page.promise;
+      });
+      const log = vi.fn();
+      const continuation = createMattermostTaskCardContinuation({ events, log });
+      const monitor = { account: { accountId: "default", config: {}, streamingMode: "off" }, core: { events },
+        client: { request }, botUserId: "bot", resources: { sendTypingIndicator: async () => {} },
+        taskCardContinuation: continuation, logVerboseMessage: log,
+      } as unknown as MattermostMonitorContext;
+      const bridge = attachMattermostRestartRecoveryProgress(monitor);
+      const runId = "recovery-run";
+      const lifecycle = (data: Record<string, unknown>, extra = {}) => {
+        for (const listener of agentListeners) listener({ ...target, runId, stream: "lifecycle",
+          seq: 1, ts: 1, data, ...extra });
+      };
+      const transcript = (messageSeq: number, value: unknown, terminalRunId?: string, route = target) => {
+        for (const listener of transcriptListeners) listener({ target: route, messageSeq, message: value, runId: terminalRunId });
+      };
+      try {
+        const restartChannelSource = { channel: "mattermost",
+          accountId: fence === "account" ? "elsewhere" : "default",
+          to: route === "direct" ? `user:${requester.senderId}` : "channel:chan-1",
+          threadId: fence === "thread" ? "elsewhere" : "root-1", messageId: requester.postId,
+          senderId: requester.senderId };
+        lifecycle({ phase: "start" }, { restartChannelSource });
+        transcript(10, { role: "user", provenance: { kind: "internal_system", sourceTool: "restart" } });
+        transcript(11, { role: "custom", customType: "openclaw.nested-tool.v1", details: {
+          runId: "foreign-run", toolName: "progress_card", input: { plan: [{ step: "Foreign", status: "completed" }] },
+          isError: false, result: { details: { revision: 2 } },
+        } });
+        const notesOnly = tool === "notes echo";
+        const steps = notesOnly ? [] : [{ step: "Verify", status: "completed" }];
+        const plan = { phase: "update", title: "Plan updated", source: "openclaw",
+          explanation: notesOnly ? "Verified release" : "1/1 complete", steps };
+        const planEvent = { stream: "plan", seq: 3, restartChannelSource,
+          sessionKey: undefined, sessionId: undefined, deliverySessionKey: target.sessionKey };
+        if (tool === "native") {
+          lifecycle(plan, { ...planEvent, runId: "unrelated-run" });
+          lifecycle(plan, { ...planEvent, sessionId: "unrelated-incarnation" });
+          lifecycle(plan, { ...planEvent, deliverySessionKey: "unrelated-session" });
+          lifecycle(plan, planEvent);
+          lifecycle({ ...plan, steps: [{ step: "Duplicate event", status: "pending" }] }, planEvent);
+        } else {
+          transcript(12, { role: "custom", customType: "openclaw.nested-tool.v1", details: {
+            runId, toolName: "progress_card", input: notesOnly ? { markdown: "**Verified release**" } : { plan: steps },
+            isError: false, result: { details: { revision: 3 } },
+          } });
+          if (tool) lifecycle(plan, planEvent);
+          if (tool === "changed plan") {
+            lifecycle({ ...plan, steps: [{ step: "Verify follow-up", status: "completed" }] }, { ...planEvent, seq: 4 });
+          }
+        }
+        transcript(13, { role: "assistant", __openclaw: { runId }, stopReason: "stop", content: [] }, runId);
+        lifecycle({ phase: "end", stopReason: "stop", executionSettled: true });
+        expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
+        if (fence === "human input") transcript(14, { role: "user", content: "A new request" });
+        if (fence === "different incarnation") {
+          transcript(14, { role: "user" }, undefined, { ...target, sessionId: "new-incarnation" });
+        }
+        page.resolve({ order: [decoy.id, card.id], posts: { [decoy.id]: decoy, [card.id]: card } });
+        if (fence) {
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
+          if (fence === "account") expect(request).not.toHaveBeenCalled();
+          if (fence === "thread" || fence === "direct peer") {
+            expect(request.mock.calls.map(([path]) => path)).toEqual(
+              fence === "thread" ? ["/posts/request"] : ["/posts/request", "/channels/chan-1"],
+            );
+          }
+          return;
+        }
+        await vi.waitFor(() => {
+          const patches = request.mock.calls.filter(([, init]) => init?.method === "PUT");
+          expect(patches).toHaveLength(tool === "changed plan" ? 3 : 2);
+          expect(patches.every(([path]) => path === "/posts/original-card/patch")).toBe(true);
+          const final = JSON.parse(String(patches.at(-1)?.[1]?.body));
+          expect(final.props.openclaw_task_progress).toMatchObject({
+            status: "completed",
+            steps: tool === "changed plan" ? [{ step: "Verify follow-up", status: "completed" }] : steps,
+          });
+          if (notesOnly) expect(final.props.openclaw_task_progress.explanation).toBe("**Verified release**");
+          expect(final.props.openclaw_mattermost.requester).toEqual(requester);
+        });
+      } finally {
+        await bridge.stop();
+        continuation.stop();
+      }
+    },
+  );
+
+  it("does not patch a child card from a route-only restart marker", async () => {
     let listener: ((event: MattermostRestartRecoveryEvent) => void) | undefined;
     const post = {
       id: "child-card", user_id: "bot", channel_id: "chan-1", root_id: "root-1", create_at: 1,
@@ -67,15 +198,9 @@ describe("Mattermost restart recovery progress", () => {
     const bridge = attachMattermostRestartRecoveryProgress(monitor);
     listener?.({ runId: "recover", sessionKey: "agent:main:mattermost:channel:chan-1:thread:root-1",
       mainSessionRestartRecovery: true, stream: "lifecycle", data: { phase: "start" } });
-    listener?.({ runId: "recover", mainSessionRestartRecovery: true, stream: "lifecycle", data });
+    listener?.({ runId: "recover", mainSessionRestartRecovery: true, stream: "lifecycle", data: { phase: "end" } });
     await bridge.stop();
-    const patches = request.mock.calls.filter(([, init]) => init?.method === "PUT");
-    if (heading) {
-      expect(patches).toHaveLength(1);
-      expect(patches[0][0]).toBe("/posts/child-card/patch");
-      expect(JSON.parse(String(patches[0][1]?.body)).message).toBe(
-        post.message.replace("In progress", heading));
-    } else expect(patches).toHaveLength(0);
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("parses only canonical Mattermost channel and group routes", () => {

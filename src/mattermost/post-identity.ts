@@ -1,11 +1,13 @@
 // Mattermost plugin module persists provider post identities in native post props.
 import {
+  fetchMattermostChannel,
   fetchMattermostChannelPosts,
+  fetchMattermostPost,
   fetchMattermostPostThread,
   type MattermostClient,
   type MattermostPost,
 } from "./client.js";
-import { readMattermostRestartCancelledTask } from "./task-progress-card.js";
+import { readMattermostRestartCancelledTask, readMattermostRestartTask } from "./task-progress-card.js";
 import { restoreMattermostTaskMessage } from "./task-progress-projection.js";
 
 const MATTERMOST_IDENTITY_PROP = "openclaw_mattermost";
@@ -213,6 +215,64 @@ function isStandaloneRestartRequest(post: MattermostPost): boolean {
 function isOrdinaryInput(post: MattermostPost, botUserId: string): boolean {
   return Boolean(post.user_id) && post.user_id !== botUserId &&
     !post.delete_at && !post.type && !post.props?.from_webhook;
+}
+
+export async function findMattermostAutomaticRestartTask(params: Omit<MattermostPostIdentityScope, "channelId"> & {
+  client: MattermostClient;
+  botUserId: string;
+  requester: MattermostTaskRequester;
+  to: string;
+  log: (message: string) => void;
+}): Promise<ReturnType<typeof readMattermostRestartTask>> {
+  const { requester, client, botUserId, accountId, agentId, threadId } = params;
+  const target = /^(channel|user):([^:\s]+)$/u.exec(params.to);
+  if (!target || (target[1] === "user" && target[2] !== requester.senderId)) return undefined;
+  try {
+    const source = await fetchMattermostPost(client, requester.postId);
+    const channelId = source.channel_id;
+    const sourceRoot = source.root_id || undefined;
+    if (!channelId || source.id !== requester.postId || source.user_id !== requester.senderId ||
+        !source.create_at || !isOrdinaryInput(source, botUserId) ||
+        (sourceRoot ?? (source.id === threadId ? source.id : undefined)) !== threadId) return undefined;
+    if (target[1] === "channel") {
+      if (channelId !== target[2]) return undefined;
+    } else {
+      const direct = await fetchMattermostChannel(client, channelId);
+      if (direct.id !== channelId || direct.type !== "D" || direct.delete_at ||
+          direct.name !== [botUserId, requester.senderId].sort().join("__")) return undefined;
+    }
+    const scope = { accountId, agentId, channelId, threadId };
+    const { messages } = threadId
+      ? await fetchMattermostPostThread(client, threadId, { limit: RECOVERY_LOOKUP_LIMIT })
+      : await fetchMattermostChannelPosts(client, channelId, { limit: RECOVERY_LOOKUP_LIMIT });
+    let matchingPostId: string | undefined;
+    let matched: ReturnType<typeof readMattermostRestartTask>;
+    for (const post of messages) {
+      if (!post.id || post.channel_id !== channelId || post.delete_at ||
+          (post.type && post.type !== "custom_openclaw_task") ||
+          post.props?.from_webhook || !isExactRoutePost({ ...scope, botUserId, post }) ||
+          !post.create_at || post.create_at < source.create_at) continue;
+      const identity = readPostIdentity(post);
+      const binding = readRecord(readRecord(post.props?.[MATTERMOST_IDENTITY_PROP])?.requester);
+      if ((identity?.kind !== "task_progress" && identity?.kind !== "subagent_progress") ||
+          identity.accountId !== accountId || identity.agentId !== agentId ||
+          identity.channelId !== channelId || identity.threadId !== threadId ||
+          binding?.postId !== requester.postId || binding.senderId !== requester.senderId) continue;
+      if (matchingPostId && matchingPostId !== post.id) return undefined;
+      matchingPostId = post.id;
+      const restored = restoreMattermostTaskMessage(post, botUserId);
+      const status = readRecord(restored.props?.openclaw_task_progress)?.status;
+      if (status !== "in_progress" && status !== "cancelled") continue;
+      const task = readMattermostRestartTask(restored, identity.kind === "task_progress", status);
+      if (task) {
+        matched = { ...task, postProps: buildMattermostPostIdentityProps(identity.kind, scope, requester) };
+      }
+    }
+    return matched;
+  } catch (error: unknown) {
+    params.log(`mattermost automatic restart task lookup failed: ${String(error)}`);
+    return undefined;
+  }
 }
 
 export async function findMattermostManualRestartTask(params: MattermostPostIdentityScope & {

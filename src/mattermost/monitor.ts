@@ -253,7 +253,6 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
     handleModelPickerInteraction: createMattermostModelPickerInteractionHandler(monitor),
     abortSignal: opts.abortSignal,
   });
-  const restartRecoveryProgress = attachMattermostRestartRecoveryProgress(monitor);
   let slashRegistrationTask: Promise<void> | null = null;
   const startSlashRegistration = () => {
     if (slashRegistrationTask || opts.abortSignal?.aborted) {
@@ -383,6 +382,7 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
     events: core.events,
     log: logVerboseMessage,
   });
+  const restartRecoveryProgress = attachMattermostRestartRecoveryProgress(monitor);
   opts.abortSignal?.addEventListener("abort", monitor.taskCardContinuation.stop, { once: true });
 
   try {

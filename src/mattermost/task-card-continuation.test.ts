@@ -14,6 +14,7 @@ const yieldedEnd = { phase: "end", yielded: true, livenessState: "paused", stopR
 
 async function fixture(options: { noPlan?: boolean; noChildren?: boolean; missingId?: boolean; yielded?: boolean; allCompleted?: boolean; childRunning?: boolean;
   progress?: { explanation?: string; markdown?: string }; adopted?: boolean;
+  execRunId?: string;
   execReceipt?: Promise<"completed" | "failed" | "cancelled" | "skipped"> } = {}) {
   const request = vi.fn<MattermostClient["request"]>(async () => (options.missingId ? { message: "accepted" } : { id: "original-card" }) as never);
   const client: MattermostClient = {
@@ -24,7 +25,9 @@ async function fixture(options: { noPlan?: boolean; noChildren?: boolean; missin
   const listeners = new Set<(update: Update) => void>();
   const agentListeners = new Set<Parameters<Events["onAgentEvent"]>[0]>();
   const events = {
-    getPendingExecContinuations: () => options.execReceipt ? [options.execReceipt] : [],
+    getPendingExecContinuations: ({ runId }: { runId: string }) =>
+      options.execReceipt && (!options.execRunId || options.execRunId === runId)
+        ? [options.execReceipt] : [],
     onSessionTranscriptUpdate: (listener: (update: Update) => void) => {
       listeners.add(listener); return () => { listeners.delete(listener); };
     },
@@ -292,6 +295,85 @@ describe("native session-card projection after automatic input", () => {
       f.end("next-exec-run");
       await drain();
       expect(f.request.mock.calls.length).toBeGreaterThan(count);
+    } finally { f.bridge.stop(); }
+  });
+
+  it.each(["foreign exec", "human input", "missing receipt"] as const)(
+    "keeps the retained card fenced against %s during an exec handoff",
+    async (boundary) => {
+      const receipt = Promise.withResolvers<"completed">();
+      const f = await fixture({ yielded: true, noChildren: true, execRunId: "first-wake",
+        execReceipt: boundary === "missing receipt" ? undefined : receipt.promise });
+      const wake = (runId: string) => f.emit({
+        role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId },
+      });
+      const saveAndEnd = (runId: string) => {
+        f.emit(nativeSave(runId));
+        f.emit({ role: "assistant", __openclaw: { runId }, stopReason: "stop", content: [] }, runId);
+        f.end(runId);
+      };
+      try {
+        await f.finish();
+        wake("older-run");
+        f.emit(nativeSave("first-wake", false));
+        f.emit({ role: "toolResult", __openclaw: { runId: "first-wake" },
+          toolName: "sessions_yield", isError: false, details: { status: "yielded" } });
+        f.end("first-wake", yieldedEnd);
+        await drain();
+        const writes = f.request.mock.calls.length;
+        if (boundary === "foreign exec") {
+          wake("unrelated-run");
+          saveAndEnd("unrelated-wake");
+        } else if (boundary === "human input") {
+          f.emit({ role: "user", content: [] });
+        } else {
+          f.emit({ role: "user", provenance: { kind: "inter_session", sourceChannel: "internal",
+            sourceTool: "subagent_settle", sourceSessionKey: "untracked-child" } });
+        }
+        await drain();
+        expect(f.request.mock.calls).toHaveLength(writes);
+
+        wake("first-wake");
+        saveAndEnd("second-wake");
+        receipt.resolve("completed");
+        await drain();
+        if (boundary === "foreign exec") {
+          expect(f.message()).toContain("Task progress · Completed");
+        } else {
+          expect(f.request.mock.calls).toHaveLength(writes);
+          expect(f.message()).toContain("Task progress · In progress");
+        }
+      } finally { f.bridge.stop(); }
+    },
+  );
+
+  it("settles an admitted exec wake on the exact final message lifecycle receipt", async () => {
+    const f = await fixture({ yielded: true, noChildren: true });
+    const runId = "exec-wake";
+    const terminalReceipt = { runId, sessionId: target.sessionId, sourceReplyDelivered: true,
+      successfulToolNames: ["progress_card", "message"] };
+    const lifecycle = { phase: "end", stopReason: "toolUse", aborted: false, executionSettled: true,
+      terminalReply: { disposition: "empty" }, terminalReceipt };
+    try {
+      await f.finish();
+      f.emit({ role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId: "older-run" } });
+      f.emit(nativeSave(runId));
+      for (const unproven of [
+        { executionSettled: false },
+        { terminalReply: { disposition: "visible" } },
+        { terminalReceipt: { ...terminalReceipt, sourceReplyDelivered: false } },
+        { terminalReceipt: { ...terminalReceipt, successfulToolNames: ["progress_card"] } },
+        { terminalReceipt: { ...terminalReceipt, runId: "different-run" } },
+        { terminalReceipt: { ...terminalReceipt, sessionId: "different-incarnation" } },
+      ]) {
+        f.end(runId, { ...lifecycle, ...unproven });
+        await drain();
+        expect(f.message()).toContain("Task progress · In progress");
+      }
+      f.end(runId, lifecycle);
+      await drain();
+      expect(f.message()).toContain("Task progress · Completed");
+      expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
     } finally { f.bridge.stop(); }
   });
 

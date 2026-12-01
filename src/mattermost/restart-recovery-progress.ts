@@ -4,26 +4,35 @@ import {
   createChannelProgressDraftCompositor,
   createTypingKeepaliveLoop,
 } from "openclaw/plugin-sdk/channel-outbound";
-import { updateMattermostPost } from "./client.js";
+import { normalizeAccountId } from "openclaw/plugin-sdk/account-id";
+import { resolveDefaultMattermostAccountId } from "./accounts.js";
 import { createMattermostDraftStream } from "./draft-stream.js";
 import { resolveMattermostTextLimit } from "./text-limits.js";
 import { shouldUpdateMattermostDraftToolProgress } from "./monitor-context.js";
-import { isMattermostTaskProgressYieldedWaiting } from "./task-progress-card.js";
+import { createMattermostTaskProgressCard } from "./task-progress-card.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
 import {
   buildMattermostPostIdentityProps,
-  hydrateMattermostRecoveryPostIdentity,
-  renderMattermostRecoveredTaskTerminal,
-  type MattermostRecoveredTaskTerminalStatus,
+  findMattermostAutomaticRestartTask,
 } from "./post-identity.js";
 
 export type MattermostRestartRecoveryEvent = {
   runId: string;
   stream: string;
   data: Record<string, unknown>;
+  agentId?: string;
+  sessionId?: string;
   sessionKey?: string;
   deliverySessionKey?: string;
   mainSessionRestartRecovery?: true;
+  restartChannelSource?: {
+    channel: string;
+    accountId?: string;
+    to: string;
+    threadId?: string | number;
+    messageId: string;
+    senderId: string;
+  };
 };
 
 export type MattermostRestartRecoveryRoute = {
@@ -81,6 +90,7 @@ export function createMattermostRestartRecoveryProgressBridge(params: {
     runId: string;
     route: MattermostRestartRecoveryRoute;
   }) => MattermostRestartRecoveryRunUi;
+  recoverTask?: (event: MattermostRestartRecoveryEvent) => void;
   log: (message: string) => void;
 }) {
   const activeRuns = new Map<string, ActiveRecoveryRun>();
@@ -133,9 +143,13 @@ export function createMattermostRestartRecoveryProgressBridge(params: {
   };
 
   const listener = (event: MattermostRestartRecoveryEvent) => {
-    if (stopped || event.mainSessionRestartRecovery !== true || !event.runId) {
+    if (stopped || !event.runId) {
       return;
     }
+    if (event.stream === "lifecycle" && event.data.phase === "start" && event.restartChannelSource) {
+      params.recoverTask?.(event);
+    }
+    if (event.mainSessionRestartRecovery !== true) return;
     if (isTerminalLifecycleEvent(event)) {
       enqueue(event.runId, (ui) => ui.event(event));
       retire(event.runId);
@@ -204,29 +218,6 @@ function readRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-function resolveRecoveryTerminalStatus(
-  event: MattermostRestartRecoveryEvent,
-): MattermostRecoveredTaskTerminalStatus | undefined {
-  if (event.stream !== "lifecycle") {
-    return undefined;
-  }
-  if (event.data.phase !== "end" && event.data.phase !== "error") {
-    return undefined;
-  }
-  if (event.data.stopReason === "timeout" || event.data.status === "timeout" ||
-      event.data.status === "timed_out" || event.data.timeoutPhase != null) return "failed";
-  if (isMattermostTaskProgressYieldedWaiting(event.data)) return undefined;
-  if (event.data.aborted === true || event.data.status === "cancelled" ||
-      event.data.stopReason === "restart" || event.data.stopReason === "superseded") return "cancelled";
-  if (event.data.phase === "end" && event.data.error == null) return "completed";
-  const terminalReason = [event.data.reason, event.data.error, event.data.message, event.data.status]
-    .filter((value): value is string => typeof value === "string")
-    .join(" ");
-  return event.data.aborted === true || /cancel(?:led|ed|ation)?/i.test(terminalReason)
-    ? "cancelled"
-    : "failed";
-}
-
 function createMattermostRestartRecoveryRunUi(params: {
   monitor: MattermostMonitorContext;
   route: MattermostRestartRecoveryRoute;
@@ -254,32 +245,11 @@ function createMattermostRestartRecoveryRunUi(params: {
     return typing;
   };
 
-  const identity = hydrateMattermostRecoveryPostIdentity({
-    client: params.monitor.client,
-    botUserId: params.monitor.botUserId,
-    channelId: params.route.channelId,
-    threadId: params.route.threadId,
-    accountId: account.accountId,
-    agentId: params.route.agentId,
-    log: params.monitor.logVerboseMessage,
-  });
-  const updateRecoveredTaskTerminal = async (event: MattermostRestartRecoveryEvent) => {
-    const status = resolveRecoveryTerminalStatus(event);
-    if (!status) {
-      return;
-    }
-    const recovered = await identity;
-    const message = renderMattermostRecoveredTaskTerminal(recovered?.taskPost.message, status);
-    if (!recovered?.taskPost.id || !message) {
-      return;
-    }
-    await updateMattermostPost(params.monitor.client, recovered.taskPost.id, { message });
-  };
   const typing = startTyping();
 
   if (!shouldUpdateMattermostDraftToolProgress(account)) {
     return {
-      event: updateRecoveredTaskTerminal,
+      event: () => {},
       stop: () => typing.stop(),
     };
   }
@@ -299,44 +269,28 @@ function createMattermostRestartRecoveryRunUi(params: {
     accountId: account.accountId,
   });
   const chunkMode = core.channel.text.resolveChunkMode(cfg, "mattermost", account.accountId);
-  const draft = identity.then((recovered) => {
-    if (recovered) {
-      params.monitor.logVerboseMessage(
-        `mattermost restart recovery identity hydrated run=${params.runId} source=${recovered.source} task=${recovered.taskPost.id} result=${recovered.resultPost?.id ?? "none"}`,
-      );
-    }
-    return createMattermostDraftStream({
-      client: params.monitor.client,
+  const draft = createMattermostDraftStream({
+    client: params.monitor.client,
+    channelId: params.route.channelId,
+    rootId: params.route.threadId,
+    postProps: buildMattermostPostIdentityProps("turn_result", {
+      accountId: account.accountId,
+      agentId: params.route.agentId,
       channelId: params.route.channelId,
-      rootId: params.route.threadId,
-      ...(recovered?.resultPost
-        ? {
-            initialPost: {
-              id: recovered.resultPost.id,
-              message: recovered.resultPost.message,
-              silent: recovered.resultPost.props?.silent_notification === true,
-            },
-          }
-        : {}),
-      postProps: buildMattermostPostIdentityProps("turn_result", {
-        accountId: account.accountId,
-        agentId: params.route.agentId,
-        channelId: params.route.channelId,
-        ...(params.route.threadId ? { threadId: params.route.threadId } : {}),
-      }),
-      silentProgress: true,
-      workDetails: true,
-      throttleMs: 1200,
-      maxChars: textLimit,
-      chunkText: (value) =>
-        core.channel.text.chunkMarkdownTextWithMode(
-          core.channel.text.convertMarkdownTables(value, tableMode),
-          textLimit,
-          chunkMode,
-        ),
-      log: params.monitor.logVerboseMessage,
-      warn: params.monitor.logVerboseMessage,
-    });
+      ...(params.route.threadId ? { threadId: params.route.threadId } : {}),
+    }),
+    silentProgress: true,
+    workDetails: true,
+    throttleMs: 1200,
+    maxChars: textLimit,
+    chunkText: (value) =>
+      core.channel.text.chunkMarkdownTextWithMode(
+        core.channel.text.convertMarkdownTables(value, tableMode),
+        textLimit,
+        chunkMode,
+      ),
+    log: params.monitor.logVerboseMessage,
+    warn: params.monitor.logVerboseMessage,
   });
   const progress = createChannelProgressDraftCompositor({
     entry: account.config,
@@ -345,20 +299,15 @@ function createMattermostRestartRecoveryRunUi(params: {
     active: true,
     seed: `restart-recovery:${account.accountId}:${params.route.channelId}:${params.runId}`,
     update: async (text, options) => {
-      const recoveredDraft = await draft;
-      recoveredDraft.update(text);
+      draft.update(text);
       if (options?.flush) {
-        await recoveredDraft.flush();
+        await draft.flush();
       }
     },
   });
 
   return {
     async event(event) {
-      if (event.stream === "lifecycle") {
-        await updateRecoveredTaskTerminal(event);
-        return;
-      }
       if (
         event.data.hideFromChannelProgress === true ||
         event.data.suppressChannelProgress === true
@@ -410,9 +359,31 @@ function createMattermostRestartRecoveryRunUi(params: {
     async stop() {
       typing.stop();
       progress.cancel();
-      await (await draft).clear();
+      await draft.clear();
     },
   };
+}
+
+function recoverMattermostTaskCard(monitor: MattermostMonitorContext, event: MattermostRestartRecoveryEvent) {
+  const { restartChannelSource: source, sessionKey, sessionId, agentId, runId } = event;
+  if (!sessionKey || !sessionId || !agentId || source?.channel !== "mattermost" ||
+      !readString(source.messageId) || !readString(source.senderId)) return;
+  const threadId = source.threadId == null ? undefined : String(source.threadId);
+  if (threadId !== undefined && !readString(threadId)) return;
+  const accountId = normalizeAccountId(source.accountId ?? resolveDefaultMattermostAccountId(monitor.cfg));
+  if (accountId !== monitor.account.accountId) return;
+  const requester = { postId: source.messageId, senderId: source.senderId };
+  monitor.taskCardContinuation?.recover({
+    agentId, sessionId, sessionKey, runId,
+    card: createMattermostTaskProgressCard({
+      client: monitor.client, log: monitor.logVerboseMessage,
+    }),
+    load: () => findMattermostAutomaticRestartTask({
+      accountId, agentId, threadId, to: source.to, requester,
+      client: monitor.client, botUserId: monitor.botUserId,
+      log: monitor.logVerboseMessage,
+    }),
+  });
 }
 
 export function attachMattermostRestartRecoveryProgress(
@@ -422,6 +393,7 @@ export function attachMattermostRestartRecoveryProgress(
     subscribe: (listener) => monitor.core.events.onAgentEvent(listener),
     createRunUi: ({ route, runId }) =>
       createMattermostRestartRecoveryRunUi({ monitor, route, runId }),
+    recoverTask: (event) => recoverMattermostTaskCard(monitor, event),
     log: monitor.logVerboseMessage,
   });
 }

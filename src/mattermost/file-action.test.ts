@@ -393,6 +393,66 @@ describe("downloadMattermostPostAttachment", () => {
     expect(saveSignal?.aborted).toBe(true);
   });
 
+  // Mirrors the SDK channel-read resource that saveRemoteMedia hands to the parent scope:
+  // it re-checks the request signal and the caller assertion when the outer read is accepted.
+  function retainSavedResource(fixture: Awaited<ReturnType<typeof setup>>) {
+    const retained: { check?: () => void } = {};
+    fixture.save.mockImplementationOnce(
+      async (params: {
+        requestInit?: RequestInit;
+        assertCurrent?: () => void;
+        maxBytes: number;
+      }) => {
+        const signal = params.requestInit?.signal;
+        retained.check = () => {
+          signal?.throwIfAborted();
+          params.assertCurrent?.();
+        };
+        await writeFile(fixture.savedPath, "aaaa");
+        return { path: fixture.savedPath, contentType: "text/plain", fileName: "fixture.txt" };
+      },
+    );
+    return retained;
+  }
+
+  it("keeps an accepted download current through outer acceptance", async () => {
+    const fixture = await setup();
+    let now = 1_000;
+    Object.assign(fixture.dependencies!, { now: () => now });
+    const retained = retainSavedResource(fixture);
+
+    await expect(fixture.run()).resolves.toMatchObject({
+      details: { path: fixture.savedPath },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(() => retained.check?.()).not.toThrow();
+    now += 60_000;
+    expect(() => retained.check?.()).not.toThrow();
+    expect(await readFile(fixture.savedPath, "utf8")).toBe("aaaa");
+  });
+
+  it("still lets caller cancellation revoke an accepted download before outer acceptance", async () => {
+    const fixture = await setup();
+    const controller = new AbortController();
+    const retained = retainSavedResource(fixture);
+
+    await fixture.run({ signal: controller.signal });
+    controller.abort(new DOMException("cancelled", "AbortError"));
+
+    expect(() => retained.check?.()).toThrow(expect.objectContaining({ name: "AbortError" }));
+  });
+
+  it("revokes the retained resource when the download is rejected", async () => {
+    const fixture = await setup({ confirmedPost: { file_ids: [] } });
+    const retained = retainSavedResource(fixture);
+
+    await expect(fixture.run()).rejects.toThrow("not attached to an available post");
+
+    expect(() => retained.check?.()).toThrow(expect.objectContaining({ name: "AbortError" }));
+    await expect(stat(fixture.savedPath)).rejects.toThrow();
+  });
+
   it("bounds the entire operation and removes a late save even if the saver ignores cancellation", async () => {
     const fixture = await setup();
     vi.useFakeTimers();

@@ -929,6 +929,17 @@ failure, reply delivery failure, or failed subagent. Explicit timeout facts take
 precedence over a mechanical abort. These notes use the existing Markdown and
 explanation payload. Raw exceptions and arbitrary reason text stay out of the card.
 
+When the Gateway restarts an interrupted Mattermost run, a host-provided
+`restartChannelSource` can reattach its original Mattermost card without a new
+message. The plugin verifies the original request and its sender against
+Mattermost and selects the single bot-owned In progress or restart-cancelled
+card bound to that request, account, agent, and channel or direct conversation.
+Threaded turns must also match the original thread. The recovered
+run's successful native plan events, committed wrapped plan updates, and settled
+lifecycle write to that same post. Final results still use the normal delivery
+path. Automatic attachment requires both the host source receipt and the
+card's exact requester binding.
+
 A standalone `繼續` reply can resume a task card cancelled by a Gateway restart.
 The sender must match the thread root author and the nearest ordinary input
 before the card. The plugin checks up to 30 preceding replies and considers

@@ -67,9 +67,10 @@ type MattermostTaskProgressSnapshot = {
   terminalNote?: string;
 };
 
-type RestartCancelledTask = {
+type RestartTask = {
   postId: string;
   plan: Pick<MattermostTaskProgressSnapshot, "hasPlan" | "steps" | "title" | "explanation">;
+  postProps?: Record<string, unknown>;
 };
 
 type MattermostTaskProgressWorkSessionStatus =
@@ -373,15 +374,28 @@ export function renderMattermostTaskProgressCard(
 export function readMattermostRestartCancelledTask(
   post: MattermostPost,
   hasPlan: boolean,
-): RestartCancelledTask | undefined {
+): RestartTask | undefined {
+  return readMattermostRestartTask(post, hasPlan, "cancelled");
+}
+
+export function readMattermostRestartTask(
+  post: MattermostPost,
+  hasPlan: boolean,
+  status: "cancelled" | "in_progress",
+): RestartTask | undefined {
   const card = post.props?.openclaw_task_progress as Record<string, unknown> | undefined;
-  const explanation = card?.explanation;
-  if (card?.version !== 1 || card.status !== "cancelled" || card.source_message !== post.message ||
-      !post.message?.startsWith("#### Task progress · Cancelled\n") ||
-      typeof explanation !== "string" ||
-      (explanation !== RESTART_CANCELLATION_NOTE && !explanation.endsWith(`\n\n${RESTART_CANCELLATION_NOTE}`)) ||
+  let explanation = typeof card?.explanation === "string" ? card.explanation : undefined;
+  if (card?.version !== 1 || card.status !== status || card.source_message !== post.message ||
+      !post.message?.startsWith(`#### Task progress · ${renderStatus(status)}\n`) ||
       !Array.isArray(card.steps) || card.steps.length > MAX_PLAN_STEPS ||
       (!hasPlan && card.steps.length > 0)) return undefined;
+  if (status === "cancelled") {
+    if (explanation === undefined ||
+        (explanation !== RESTART_CANCELLATION_NOTE && !explanation.endsWith(`\n\n${RESTART_CANCELLATION_NOTE}`))) {
+      return undefined;
+    }
+    explanation = explanation.slice(0, -RESTART_CANCELLATION_NOTE.length);
+  }
   const steps: AgentPlanStep[] = [];
   for (const entry of card.steps) {
     if (!entry || typeof entry.step !== "string" ||
@@ -395,7 +409,7 @@ export function readMattermostRestartCancelledTask(
     plan: {
       hasPlan,
       title: typeof card.title === "string" ? normalizeTitle(card.title) : undefined,
-      explanation: normalizeExplanation(explanation.slice(0, -RESTART_CANCELLATION_NOTE.length)),
+      explanation: normalizeExplanation(explanation),
       steps: normalizeSteps(steps),
     },
   };
@@ -403,13 +417,14 @@ export function readMattermostRestartCancelledTask(
 
 export function createMattermostTaskProgressCard(params: {
   client: MattermostClient;
-  channelId: string;
+  channelId?: string;
   rootId?: string;
   postProps?: Record<string, unknown>;
   claimResultPost?: () => Promise<string | undefined>;
   onSettled?: () => void;
   log: (message: string) => void;
 }) {
+  let postProps = params.postProps;
   let activeRunId: string | undefined;
   let createAttempts = 0;
   let createDisabled = false;
@@ -449,9 +464,9 @@ export function createMattermostTaskProgressCard(params: {
     }
     const message = renderMattermostTaskProgressCard(snapshot);
     const kind = snapshot.hasPlan === false ? "subagent_progress" : "task_progress";
-    const identity = params.postProps?.openclaw_mattermost;
+    const identity = postProps?.openclaw_mattermost;
     const props = {
-      ...params.postProps,
+      ...postProps,
       ...(identity && typeof identity === "object"
         ? { openclaw_mattermost: { ...identity, kind } } : {}),
       openclaw_task_progress: {
@@ -500,7 +515,7 @@ export function createMattermostTaskProgressCard(params: {
       }
     }
     if (!taskPostId) {
-      if (createDisabled || createAttempts >= MAX_CREATE_ATTEMPTS) {
+      if (!params.channelId || createDisabled || createAttempts >= MAX_CREATE_ATTEMPTS) {
         return false;
       }
       createAttempts += 1;
@@ -723,9 +738,10 @@ export function createMattermostTaskProgressCard(params: {
       lifecycleTerminal = undefined;
       lifecycleTerminalNote = undefined;
     },
-    adoptRestartCancelledTask: (task: RestartCancelledTask) => {
+    adoptRestartTask: (task: RestartTask) => {
       if (taskPostId || latestSnapshot || parentFinished) return;
       taskPostId = task.postId;
+      postProps = task.postProps ?? postProps;
       latestSnapshot = { ...task.plan, revision: 0, status: "in_progress" };
     },
     noteAgentEvent: (event: MattermostTaskProgressAgentEvent) => {

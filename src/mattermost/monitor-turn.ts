@@ -1059,7 +1059,7 @@ export async function dispatchMattermostInboundTurn(
                   hasStartedWork = true;
                   reactions.noteRunStart(runId);
                   if (!initialRunId && restartTask) {
-                    taskProgressCard.adoptRestartCancelledTask(restartTask);
+                    taskProgressCard.adoptRestartTask(restartTask);
                   }
                   initialRunId ??= runId;
                   taskProgressCard.noteRunStart(runId);

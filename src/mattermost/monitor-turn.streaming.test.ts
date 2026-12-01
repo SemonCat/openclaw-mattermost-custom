@@ -622,6 +622,153 @@ describe("Mattermost monitor streaming boundaries", () => {
   );
 
   it.each([
+    { beforeCleanup: false, surface: "nested" },
+    { beforeCleanup: true, surface: "nested" },
+    { beforeCleanup: false, surface: "wrapped" },
+  ])("updates the yielded task card across separated exec wakes (before cleanup: $beforeCleanup, save: $surface)", async ({ beforeCleanup, surface }) => {
+    vi.useFakeTimers();
+    const f = fixture("off");
+    type Events = MattermostMonitorContext["core"]["events"];
+    const transcripts = new Set<Parameters<Events["onSessionTranscriptUpdate"]>[0]>();
+    const agents = new Set<Parameters<Events["onAgentEvent"]>[0]>();
+    const receipt = Promise.withResolvers<"completed">();
+    const target = { agentId: "main", sessionId: "test-session",
+      sessionKey: "agent:main:mattermost:channel:channel-1:thread:thread-1" };
+    const getPendingExecContinuations = vi.fn((scope: typeof target & { runId: string }) =>
+      scope.runId === "first-exec-wake" ? [receipt.promise] : []);
+    const events: Events & { getPendingExecContinuations: typeof getPendingExecContinuations } = {
+      getPendingExecContinuations,
+      onSessionTranscriptUpdate: (listener) => {
+        transcripts.add(listener);
+        return () => { transcripts.delete(listener); };
+      },
+      onAgentEvent: (listener) => {
+        agents.add(listener);
+        return () => { agents.delete(listener); };
+      },
+    };
+    f.monitor.core.events = events;
+    const continuation = createMattermostTaskCardContinuation({ events, log: vi.fn() });
+    f.monitor.taskCardContinuation = continuation;
+    let messageSeq = 0;
+    const emit = (message: unknown, runId?: string) => {
+      for (const listener of transcripts) listener({ target, messageSeq: ++messageSeq, message, runId });
+    };
+    const lifecycle = (runId: string, data: Record<string, unknown>) => {
+      for (const listener of agents) listener({
+        ...target, runId, stream: "lifecycle", data,
+      });
+    };
+    const tool = (runId: string, name: string, args: unknown, details: unknown, content: unknown[] = []) => {
+      const id = `${runId}-${name}`;
+      emit({ role: "assistant", __openclaw: { runId }, stopReason: "toolUse",
+        content: [{ type: "toolCall", id, name, arguments: args }] });
+      emit({ role: "toolResult", __openclaw: { runId }, toolName: name, toolCallId: id,
+        isError: false, content, details });
+    };
+    const yieldRun = (runId: string) => {
+      if (surface !== "nested") tool(runId, "sessions_yield", {}, { status: "yielded" });
+      emit({ role: "assistant", __openclaw: { runId }, stopReason: "aborted",
+        content: [{ type: "text", text: "" }], errorMessage: "Agent run aborted" }, runId);
+      messageSeq -= 1;
+      lifecycle(runId, { phase: "finishing", stopReason: "aborted", aborted: false });
+      lifecycle(runId, { phase: "end", executionSettled: true, stopReason: "end_turn",
+        yielded: true, livenessState: "paused", aborted: false,
+        terminalReceipt: { runId, sessionId: target.sessionId, successfulToolNames: ["sessions_yield"] } });
+    };
+    const wake = (origin: string) => emit({
+      role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId: origin },
+    });
+    const plan = (completed: number) => [
+      { step: "Deploy candidate", status: completed > 0 ? "completed" : "in_progress" },
+      { step: "Verify scheduled run", status: completed === 2 ? "completed" : "pending" },
+    ] as const;
+    const savePlan = (runId: string, completed: number, revision: number) => {
+      const args = { plan: plan(completed) };
+      const details = { revision, steps: { completed, total: 2 } };
+      if (surface === "nested") {
+        emit({ role: "custom", customType: "openclaw.nested-tool.v1", display: true,
+          excludeFromContext: true, content: "", details: { runId, toolName: "progress_card",
+            scopeId: runId, afterEntryId: null, startOrder: 0, parentToolCallId: `${runId}-wrapper`,
+            toolCallId: `${runId}-progress`, startedAt: 1, timestamp: 1,
+            input: args, isError: false, result: { content: [], details } }, timestamp: 1 });
+      } else {
+        const descriptor = { id: "openclaw:core:progress_card", name: "progress_card", source: "openclaw" };
+        const content = [{ type: "text", text: `Progress card updated (rev ${revision}, ${completed}/2 done)` }];
+        tool(runId, "dispatch_action", { id: descriptor.id, args }, undefined, [{
+            type: "text", text: JSON.stringify({ tool: descriptor, result: { content, details } }),
+          }]);
+      }
+    };
+    const firstWake = () => {
+      wake("preceding-inbound-run");
+      savePlan("first-exec-wake", 1, 13);
+      if (surface !== "nested") {
+        tool("first-exec-wake", "exec", { background: true },
+          { status: "running", sessionId: "process-2" });
+      }
+      yieldRun("first-exec-wake");
+    };
+    try {
+      await f.run(async ({ replyOptions }) => {
+        emit({ role: "user", content: [], __openclaw: {
+          senderId: "user-1", transport: { channel: "mattermost", messageId: "source-post" },
+        } });
+        replyOptions?.onAgentRunStart?.("original-run");
+        await replyOptions?.onPlanUpdate?.({ source: "openclaw", steps: [...plan(0)] });
+        yieldRun("original-run");
+        if (beforeCleanup) firstWake();
+      });
+      expect(f.posts.get("post-1")?.message).toContain("Task progress · In progress");
+
+      if (!beforeCleanup) firstWake();
+      await vi.advanceTimersByTimeAsync(0);
+      const intermediateCard = f.posts.get("post-1")?.message;
+      expect(intermediateCard).toContain("Task progress · In progress");
+      expect(intermediateCard).toContain("- [x] Deploy candidate");
+
+      emit({ role: "user", provenance: { kind: "inter_session", sourceChannel: "internal",
+        sourceTool: "subagent_settle", sourceSessionKey: "agent:main:subagent:settled-child" } });
+      yieldRun("requester-settle");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.posts.get("post-1")?.message).toBe(intermediateCard);
+
+      wake("first-exec-wake");
+      savePlan("second-exec-wake", 2, 14);
+      const final = await f.monitor.client.request<MattermostPost>("/posts", {
+        method: "POST", body: JSON.stringify({
+          channel_id: "channel-1", root_id: "thread-1", message: "Scheduled run verified.",
+        }),
+      });
+      lifecycle("second-exec-wake", { phase: "finishing", stopReason: "toolUse", aborted: false });
+      lifecycle("second-exec-wake", { phase: "end", stopReason: "toolUse", aborted: false,
+        executionSettled: true, terminalReply: { disposition: "empty" },
+        terminalReceipt: { runId: "second-exec-wake", sessionId: target.sessionId,
+          sourceReplyDelivered: true, successfulToolNames: ["progress_card", "message"] },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.posts.get("post-1")?.message).toContain("Task progress · In progress");
+      receipt.resolve("completed");
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(f.posts.get("post-1")?.message).toContain("Task progress · Completed");
+      expect(f.posts.get("post-1")?.message).toContain("- [x] Verify scheduled run");
+      expect(getPendingExecContinuations).toHaveBeenCalledWith({ ...target, runId: "first-exec-wake" });
+      expect(f.posts.get("post-2")?.message).toBe("Scheduled run verified.");
+      const writes = f.calls.filter(call => call.path.startsWith("/posts"));
+      expect(writes.filter(call => call.method === "POST").map(call => call.body.message))
+        .toEqual([expect.stringContaining("Task progress · In progress"), "Scheduled run verified."]);
+      expect(writes.filter(call => call.path.endsWith("/patch")).every(call =>
+        call.path === "/posts/post-1/patch")).toBe(true);
+      expect(writes.findIndex(call => call.body.message === intermediateCard))
+        .toBeLessThan(writes.findIndex(call => call.body.message === final.message));
+      expect(writes.at(-1)?.path).toBe("/posts/post-1/patch");
+    } finally {
+      continuation.stop();
+    }
+  });
+
+  it.each([
     "no-receipt", "wrong-run", "wrong-transcript", "tool-error", "not-pending",
     "paused", "foreign-parent", "foreign-incarnation", "missing-incarnation",
     "terminal-child", "unknown-status", "replaced-child", "replaced-parent", "no-plan",
