@@ -1119,6 +1119,67 @@ describe("Mattermost monitor streaming boundaries", () => {
     },
   );
 
+  it("delivers both final answers from a same-turn follow-up in progress mode", async () => {
+    vi.useFakeTimers();
+    const f = fixture("progress", "companion");
+    f.monitor.account.config.streaming!.progress!.toolProgress = true;
+    const firstAnswer = "The request reports credits.";
+    const followupAnswer = "The previous route has its own ledger.";
+    const sendVisiblePost: typeof import("./send.js").sendMessageMattermost = async (
+      _to,
+      text,
+      options,
+    ) => {
+      const post = await f.monitor.client.request<MattermostPost>("/posts", {
+        method: "POST",
+        body: JSON.stringify({
+          channel_id: "channel-1",
+          root_id: options.replyToId,
+          message: text,
+        }),
+      });
+      const result = { channel: "mattermost" as const, channelId: "channel-1", messageId: post.id };
+      return {
+        ...result,
+        content: text,
+        receipt: createMessageReceiptFromOutboundResults({ kind: "text", results: [result] }),
+      };
+    };
+    normalSend.mockImplementationOnce(sendVisiblePost).mockImplementationOnce(sendVisiblePost);
+
+    await f.run(async (params) => {
+      expect(params.replyOptions?.disableBlockStreaming).toBe(true);
+      await params.replyOptions?.onItemEvent?.({
+        itemId: "read-1", kind: "tool", name: "read", phase: "start", status: "running",
+      });
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(f.posts.get("post-1")?.type).toBe("custom_openclaw_stream");
+      await params.replyOptions?.onAssistantMessageStart?.();
+      await params.replyOptions?.onPartialReply?.({ text: firstAnswer });
+      await params.replyOptions?.onItemEvent?.({
+        itemId: "read-2", kind: "tool", name: "read", phase: "start", status: "running",
+      });
+      await params.replyOptions?.onAssistantMessageStart?.();
+      await params.replyOptions?.onPartialReply?.({ text: followupAnswer });
+      params.dispatcher.sendFinalReply({ text: firstAnswer });
+      params.dispatcher.sendFinalReply({ text: followupAnswer });
+      await params.dispatcher.waitForIdle();
+    });
+
+    expect(f.calls.filter(
+      (call) => call.path.startsWith("/posts") && ["POST", "DELETE"].includes(call.method),
+    ).map((call) => [call.method, call.path])).toEqual([
+      ["POST", "/posts?silent=true"],
+      ["POST", "/posts"],
+      ["DELETE", "/posts/post-1"],
+      ["POST", "/posts"],
+    ]);
+    expect([...f.posts.values()].map((post) => [post.id, post.root_id, post.message])).toEqual([
+      ["post-2", "thread-1", firstAnswer],
+      ["post-3", "thread-1", followupAnswer],
+    ]);
+  });
+
   it.each(["rest", "companion"] as const)(
     "retires a completed %s execution preview without control cleanup requests",
     async (transport) => {
