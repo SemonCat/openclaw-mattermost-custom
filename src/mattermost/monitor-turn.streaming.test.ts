@@ -49,7 +49,7 @@ type Script = (
 
 afterEach(() => {
   vi.useRealTimers();
-  normalSend.mockClear();
+  normalSend.mockReset();
 });
 
 // Keep the real turn, draft, reply pipeline and SDK dispatcher. Only the host
