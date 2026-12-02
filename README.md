@@ -194,28 +194,19 @@ protected secret-entry flow.
 ### Native choice forms
 
 On a verified Mattermost 12+ server, ordinary `ask_user` prompts with multiple
-questions or `multiSelect: true` receive a **Fill form** button. Clicking it
-opens a mobile-compatible dialog. Multi-select questions use multi-select
-menus; matrices show one menu per row. Single-choice questions use dropdowns.
-The original question text and optional Other input are preserved.
-The **Web form** button opens Mattermost 12's native checkbox groups and
-matrices instead. Multiple questions with identical choices can share a native
-matrix when they do not require Other input. Existing single-choice buttons and
-protected password dialogs keep their existing handling.
+questions or `multiSelect: true` receive one **Fill form** button. It opens the
+same dialog on mobile and web. Multi-select questions use multi-select menus
+and matrices show one menu per row. Single-choice questions use dropdowns.
+The dialog preserves the original question text and optional Other input.
 
-The mobile app has a separate renderer from the server/web client. Its reviewed
-v2.44.1 renderer treats `checkbox_group` and `checkbox_matrix` as text fields,
-but supports `select` with `multiselect: true`. The default form uses those
-supported controls on every client rather than guessing the user's platform
-from a server-to-server callback. Both layouts return identical canonical
-answers. Multi-select wire values use opaque tokens, so the mobile app's
+Multi-select wire values use opaque tokens, so the mobile app's
 comma-separated serialization cannot split commas inside an original answer.
 
 The form submits all question answers to the original pending Gateway question.
 It does not create a second inbound agent turn. Unknown/older servers and
 unavailable or unsupported questions retain the host's text/Web UI fallback.
-Native checkbox groups support at most 50 options; larger canonical questions
-use that fallback.
+The dialog supports up to 50 options per question. Larger questions use the
+text/Web UI fallback.
 
 For an explicit matrix or a larger set of checkbox choices, the model can use
 `mattermost_form` in the current trusted Mattermost conversation:

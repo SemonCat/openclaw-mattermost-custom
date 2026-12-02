@@ -69,7 +69,7 @@ import {
 import { registerMattermostQuestionDelivery } from "./question-finalization.js";
 import { MATTERMOST_V12_TEXT_LIMIT, resolveMattermostTextLimit } from "./text-limits.js";
 import { createMattermostQuestionRpc } from "./question-rpc.js";
-import { buildMattermostQuestionFormButtons, readMattermostQuestion } from "./question-dialog.js";
+import { buildMattermostQuestionFormButton, readMattermostQuestion } from "./question-dialog.js";
 import { renderQuestionElements } from "./form-schema.js";
 import { mattermostWorkDetailsProps } from "./work-details.js";
 
@@ -578,7 +578,7 @@ export async function sendMessageMattermost(
       if (question.status === "pending" &&
         (question.questions.length > 1 || question.questions.some((q) => q.multiSelect))) {
         renderQuestionElements(question.questions);
-        buttons = [buildMattermostQuestionFormButtons(question.id)];
+        buttons = [[buildMattermostQuestionFormButton(question.id)]];
       }
     } catch {
       // Preserve the host's text/Web UI fallback when native form preparation is unavailable.

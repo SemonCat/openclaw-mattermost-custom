@@ -7,7 +7,7 @@ import { z } from "zod";
 import { resolveMattermostAccount } from "./accounts.js";
 import { createMattermostClient, fetchMattermostMe } from "./client.js";
 import { formQuestions, MattermostFormSchema, parseQuestionSubmission } from "./form-schema.js";
-import { buildMattermostQuestionFormButtons } from "./question-dialog.js";
+import { buildMattermostQuestionFormButton } from "./question-dialog.js";
 import { createMattermostQuestionRpc, type MattermostQuestionRpc } from "./question-rpc.js";
 import { sendMessageMattermost } from "./send.js";
 import { MATTERMOST_V12_TEXT_LIMIT, resolveMattermostTextLimit } from "./text-limits.js";
@@ -41,7 +41,7 @@ export function createMattermostFormTool(
   return {
     name: "mattermost_form",
     label: "Mattermost Form",
-    description: "Ask ordinary, non-secret choices in the current Mattermost conversation using a dialog. Fields can be select (multiple=true for multiple choices) or matrix (rows/columns; multiple=false for one choice per row). Fill form uses mobile-compatible multi-select menus and one menu per matrix row; Web form uses native checkbox groups and matrices. This waiting tool returns the same structured answers from either layout. Use ask_user for normal clarification questions. Requires Mattermost 12+. IDs must be lowercase letters/digits/underscores and start with a letter. Default wait is 90 seconds, maximum 120; a Gateway restart invalidates this transient question.",
+    description: "Ask ordinary, non-secret choices in the current Mattermost conversation using a dialog. Fields can be select (multiple=true for multiple choices) or matrix (rows/columns; multiple=false for one choice per row). Fill form opens on mobile and web with multi-select menus and one menu per matrix row. This waiting tool returns structured answers. Use ask_user for normal clarification questions. Requires Mattermost 12+. IDs must be lowercase letters/digits/underscores and start with a letter. Default wait is 90 seconds, maximum 120; a Gateway restart invalidates this transient question.",
     parameters: z.toJSONSchema(requestSchema) as never,
     async execute(toolCallId, rawParams, signal) {
       const { timeoutSeconds = 90, ...form } = requestSchema.parse(rawParams);
@@ -110,7 +110,7 @@ export function createMattermostFormTool(
         await deps.send(`channel:${channelId}`, form.title, {
           cfg: cfg(), accountId: account.accountId,
           replyToId: context.deliveryContext?.threadId == null ? undefined : String(context.deliveryContext.threadId),
-          buttons: [buildMattermostQuestionFormButtons(id, form)], questionId: id,
+          buttons: [[buildMattermostQuestionFormButton(id, form)]], questionId: id,
           assertDirectAdapterHandoff: assertCurrent,
         });
         while (Date.now() < Math.min(deadline, created.expiresAtMs)) {

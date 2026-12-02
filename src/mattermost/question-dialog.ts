@@ -61,14 +61,6 @@ export function buildMattermostQuestionFormButton(questionId: string, form?: Mat
   };
 }
 
-export function buildMattermostQuestionFormButtons(questionId: string, form?: MattermostForm) {
-  const primary = buildMattermostQuestionFormButton(questionId, form);
-  return [primary, {
-    ...primary, id: WEB_ACTION, text: "Web form", style: "default" as const,
-    context: { ...primary.context, layout: "native" },
-  }];
-}
-
 function readFormContext(context: Record<string, unknown>) {
   if (context.oc_question_form !== 1 || !questionIdSchema.safeParse(context.question_id).success) {
     throw new Error("Invalid form control");

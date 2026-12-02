@@ -67,7 +67,7 @@ describe("mattermost_form tool", () => {
     });
     expect(f.send).toHaveBeenCalledWith("channel:room", "Access", expect.objectContaining({
       replyToId: "root", questionId: request.id,
-      buttons: [[expect.objectContaining({ id: "ocquestionform" }), expect.objectContaining({ id: "ocquestionformweb" })]],
+      buttons: [[expect.objectContaining({ id: "ocquestionform", text: "Fill form" })]],
     }));
     expect(f.rpc.mock.calls[1]).toEqual(["question.waitAnswer", expect.objectContaining({ id: request.id }), expect.anything()]);
   });

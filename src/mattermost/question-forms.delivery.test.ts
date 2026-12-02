@@ -60,7 +60,7 @@ beforeEach(() => {
 });
 
 describe("Mattermost question forms delivery seams", () => {
-  it("turns a canonical question marker into one signed native form control and retires it", async () => {
+  it("posts one signed Fill form control for a canonical question and retires it", async () => {
     await sendMessageMattermost("channel:cccccccccccccccccccccccccc", "Which?", { cfg, questionId: id, replyToId: "root" });
     const body = JSON.parse(mocks.request.mock.calls.find(([path]) => path === "/posts")![1].body);
     expect(body).toMatchObject({
@@ -69,10 +69,10 @@ describe("Mattermost question forms delivery seams", () => {
         kind: "question_form_control_v1", question_id: id,
         channel_id: "cccccccccccccccccccccccccc", signature: expect.any(String),
       }, attachments: [{ actions: [{
-        id: "ocquestionform", integration: { context: {
+        id: "ocquestionform", name: "Fill form", integration: { context: {
           question_id: id, oc_question_form: 1, _token: expect.any(String),
         } },
-      }, { id: "ocquestionformweb", integration: { context: { layout: "native" } } }] }] },
+      }] }] },
     });
     expect(mocks.finalize).toHaveBeenCalledOnce();
     await mocks.finalize.mock.calls[0][0].finalize("Answered");

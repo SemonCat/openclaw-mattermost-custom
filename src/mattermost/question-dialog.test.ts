@@ -4,7 +4,7 @@ import {
   generateInteractionToken, verifyInteractionToken, type MattermostDialogSubmissionPayload,
 } from "./interactions.js";
 import {
-  buildMattermostQuestionFormButtons, createMattermostQuestionDialogController,
+  buildMattermostQuestionFormButton, createMattermostQuestionDialogController,
   MATTERMOST_QUESTION_FORM_CALLBACK,
 } from "./question-dialog.js";
 import { formQuestions, MattermostFormSchema } from "./form-schema.js";
@@ -20,7 +20,7 @@ const form = MattermostFormSchema.parse({
   }],
 });
 
-function fixture(format: "legacy" | "blocks" = "legacy", custom = true) {
+function fixture(format: "legacy" | "blocks" = "legacy", custom = true, includeWebControl = true) {
   const question = {
     id, status: "pending", sessionKey: "agent:test:room:thread:root",
     expiresAtMs: Date.now() + 60_000, questions: custom ? formQuestions(form) : [{
@@ -29,11 +29,16 @@ function fixture(format: "legacy" | "blocks" = "legacy", custom = true) {
       multiSelect: true, isOther: true,
     }],
   };
+  const primary = buildMattermostQuestionFormButton(id, custom ? form : undefined);
+  const buttons = includeWebControl ? [primary, {
+    ...primary, id: "ocquestionformweb", text: "Web form", style: "default" as const,
+    context: { ...primary.context, layout: "native" },
+  }] : [primary];
   const post: MattermostPost = {
     id: "post", user_id: "bot", channel_id: "room", root_id: "root", message: "Choose",
     props: buildButtonProps({
       accountId: "acct", channelId: "room", callbackUrl: "https://gateway/callback", format,
-      buttons: [buildMattermostQuestionFormButtons(id, custom ? form : undefined)],
+      buttons: [buttons],
     }),
   };
   let opened: { dialog: { state: string; elements: unknown[] } };
@@ -77,7 +82,7 @@ beforeEach(() => {
 
 describe("Mattermost native question dialogs", () => {
   it.each(["legacy", "blocks"] as const)("opens a mobile-compatible %s form by default and resolves row selections", async (format) => {
-    const f = fixture(format);
+    const f = fixture(format, true, false);
     expect(await f.open("compatible")).toEqual({});
     expect(f.getOpened().dialog.elements).toMatchObject([
       { name: "m0r0", type: "select", multiselect: true },
@@ -116,10 +121,8 @@ describe("Mattermost native question dialogs", () => {
     }));
   });
 
-  it("requires the current visible web control before opening the native layout", async () => {
-    const f = fixture("legacy");
-    const attachment = (f.post.props!.attachments as any[])[0];
-    attachment.actions = attachment.actions.filter((a: any) => a.id !== "ocquestionformweb");
+  it("requires a previously posted web control to open the native layout", async () => {
+    const f = fixture("legacy", true, false);
     expect(await f.open()).toHaveProperty("ephemeral_text");
     expect(await f.open("compatible")).toEqual({});
   });
@@ -172,7 +175,7 @@ describe("Mattermost native question dialogs", () => {
     }, String(signature), "acct")).toBe(false);
   });
 
-  it.each(["legacy", "blocks"] as const)("resolves the original question through a %s control after controller recreation", async (format) => {
+  it.each(["legacy", "blocks"] as const)("resolves a question through a previously posted %s web control after controller recreation", async (format) => {
     const f = fixture(format);
     expect(await f.open()).toEqual({});
     expect(f.getOpened().dialog.elements[0]).toMatchObject({ type: "checkbox_matrix" });
