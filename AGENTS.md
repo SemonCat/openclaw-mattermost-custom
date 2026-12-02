@@ -126,3 +126,10 @@ Start each OpenClaw release adaptation on `adapt/v<target-version>`. When the
 target changes, align the working branch name with the new version without
 overwriting an existing branch. Before an authorized push, verify the local and
 remote branch names both match the SDK version targeted by the adaptation.
+
+Finish each upgrade by switching the primary `openclaw-mattermost-custom`
+checkout to `adapt/v<target-version>`. Verify its branch, HEAD, and upstream
+match the release branch, commit, and remote tracking ref.
+
+Incident: `07deb1c9c6367` was pushed on `adapt/v2026.11.13` while the primary
+checkout remained on `adapt/v2026.11.10`.
