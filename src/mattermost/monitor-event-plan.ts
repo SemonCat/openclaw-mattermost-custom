@@ -150,8 +150,9 @@ export async function buildMattermostEventPlan(
           accountId: route.accountId,
           channelIngress,
           from: inboundContext.From,
-          messageId: params.postId ?? undefined,
-          sender: { id: params.senderId },
+          messageId: typeof context.MessageSid === "string" ? context.MessageSid : params.postId ?? undefined,
+          timestamp: typeof context.Timestamp === "number" ? context.Timestamp : undefined,
+          sender: { id: params.senderId, name: typeof context.SenderName === "string" ? context.SenderName : undefined },
           conversation: {
             kind,
             id: params.channelId,

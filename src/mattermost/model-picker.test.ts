@@ -226,7 +226,7 @@ describe("Mattermost model picker", () => {
     });
   });
 
-  it("falls back to the routed agent default model when no override is stored", async () => {
+  it.each([true, false])("resolves the current model with configured default=%s and no override", async (hasDefault) => {
     const testDir = fs.mkdtempSync(path.join(os.tmpdir(), "mm-model-picker-"));
     try {
       const cfg: OpenClawConfig = {
@@ -251,10 +251,10 @@ describe("Mattermost model picker", () => {
           ["openai", new Set(["gpt-5"])],
         ]),
         providers: ["anthropic", "openai"],
-        resolvedDefault: {
+        resolvedDefault: hasDefault ? {
           provider: "openai",
           model: "gpt-5",
-        },
+        } : undefined,
         modelNames: new Map<string, string>(),
       };
 
@@ -267,7 +267,7 @@ describe("Mattermost model picker", () => {
           },
           data: providerData,
         }),
-      ).toBe("openai/gpt-5");
+      ).toBe(hasDefault ? "openai/gpt-5" : undefined);
     } finally {
       fs.rmSync(testDir, { recursive: true, force: true });
     }

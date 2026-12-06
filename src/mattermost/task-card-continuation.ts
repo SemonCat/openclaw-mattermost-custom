@@ -132,6 +132,7 @@ type Owner = {
   generation: number;
   finishingGeneration?: number;
   releasing?: boolean;
+  trackingEnded?: boolean;
 };
 
 export function createMattermostTaskCardContinuation(params: {
@@ -168,14 +169,16 @@ export function createMattermostTaskCardContinuation(params: {
     draft.retire();
   };
   let stopped = false;
-  const retire = (owner: Owner) => {
+  const retire = (owner: Owner, retainForFreshRun = false) => {
     owner.active = false;
-    clearTimeout(owner.timer);
     owner.pending.length = 0;
     owner.calls.clear();
     owner.lifecycle.clear();
     owner.exec = undefined;
-    if (owners.get(owner.sessionKey) === owner) owners.delete(owner.sessionKey);
+    if (!retainForFreshRun) {
+      clearTimeout(owner.timer);
+      if (owners.get(owner.sessionKey) === owner) owners.delete(owner.sessionKey);
+    }
   };
   const createOwner = (input: Pick<Owner, "agentId" | "sessionId" | "sessionKey" | "card" |
     "initialRunId" | "initialMattermostSource" | "adoptedDraft">): Owner | undefined => {
@@ -207,12 +210,12 @@ export function createMattermostTaskCardContinuation(params: {
     owner.bufferingContinuation = false;
     if (owner.ready) owner.card.suspendContinuation();
   };
-  const fenceInput = (owner: Owner) => {
+  const fenceInput = (owner: Owner, retainForFreshRun = false) => {
     owner.nativeProjection = false;
     const hadExec = Boolean(owner.exec);
     owner.exec = undefined;
     if (hadExec) owner.execClosed = true;
-    if (!hasHostCustody(owner)) { retire(owner); return; }
+    if (!hasHostCustody(owner)) { retire(owner, retainForFreshRun); return; }
     resetInput(owner);
     if (!owner.ready || hadExec) owner.card.suspendContinuation(hadExec);
   };
@@ -299,8 +302,10 @@ export function createMattermostTaskCardContinuation(params: {
       Array.isArray(receipt.successfulToolNames) ? receipt.successfulToolNames : [];
     const paused = isMattermostTaskProgressYieldedWaiting(event.data) &&
       (owner.yieldedRunId === runId || successfulTools.includes("sessions_yield"));
+    const replyDisposition = record(event.data.terminalReply)?.disposition;
     const finalMessageDelivered = event.data.phase === "end" && event.data.stopReason === "toolUse" &&
-      record(event.data.terminalReply)?.disposition === "empty" &&
+      (replyDisposition === "empty" ||
+        replyDisposition === "visible" && receipt?.terminalDisposition === "visible") &&
       receipt?.sourceReplyDelivered === true && successfulTools.includes("message") && !failedLifecycle(event);
     if (owner.terminalRunId !== runId && !paused && !finalMessageDelivered) return;
     if (paused) owner.yieldedRunId = runId;
@@ -491,7 +496,7 @@ export function createMattermostTaskCardContinuation(params: {
       }
     }
     const owner = owners.get(update.target.sessionKey);
-    if (!owner) return;
+    if (!owner?.active) return;
     if (update.target.agentId !== owner.agentId || update.target.sessionId !== owner.sessionId) {
       retire(owner);
       return;
@@ -565,6 +570,7 @@ export function createMattermostTaskCardContinuation(params: {
   const unsubscribeAgent = params.events.onAgentEvent((event: AgentEvent) => {
     // Lifecycle events can finalize only a run already proven by committed rows.
     for (const owner of owners.values()) {
+      if (!owner.active) continue;
       const sameParent = event.sessionKey === owner.sessionKey &&
         (!event.sessionId || event.sessionId === owner.sessionId) &&
         (!event.agentId || event.agentId === owner.agentId);
@@ -627,7 +633,15 @@ export function createMattermostTaskCardContinuation(params: {
   return {
     retireSession: (sessionKey: string) => {
       const owner = owners.get(sessionKey);
-      if (owner) fenceInput(owner);
+      if (!owner) return;
+      if (owner.active) fenceInput(owner, true);
+      if (owner.active) return;
+      return () => {
+        if (owners.get(sessionKey) !== owner) return;
+        retire(owner);
+        owner.trackingEnded = true;
+        if (owner.ready) void owner.card.finishTracking(() => !stopped);
+      };
     },
     register: (input: { agentId: string; sessionId: string; sessionKey: string;
       initialRunId: string; card: Card; adoptedDraft?: Draft;
@@ -651,9 +665,10 @@ export function createMattermostTaskCardContinuation(params: {
           return true;
         },
         finishInitial: () => {
+          owner.ready = true;
+          if (owner.trackingEnded) void owner.card.finishTracking(() => !stopped);
           if (!owner.active) return;
           if (!owner.card.canContinue()) { retire(owner); return; }
-          owner.ready = true;
           drainObservations(owner);
           if (owner.exec) finishExec(owner, owner.exec);
         },

@@ -37,11 +37,11 @@ self-contained plugin artifact, then install that artifact into OpenClaw's
 managed plugin directory:
 
 ```bash
-mkdir -p .artifacts/releases/adapt-2026.11.13
+mkdir -p .artifacts/releases/adapt-2026.12.3
 npm run build
-npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.11.13
+npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.3
 openclaw plugins install \
-  ./.artifacts/releases/adapt-2026.11.13/openclaw-mattermost-custom-2026.11.13.tgz --force
+  ./.artifacts/releases/adapt-2026.12.3/openclaw-mattermost-custom-2026.12.3.tgz --force
 ```
 
 Do not use `plugins install --link` or add this source checkout to
@@ -111,7 +111,7 @@ Compared with the official plugin, this build preserves:
 - Channel/sender tool policies through the published host's shared policy pipeline.
 - Up to ten ordered attachments on one post, including ordinary inbound replies.
 
-This artifact targets the published OpenClaw `2026.11.13` SDK and requires an
+This artifact targets the published OpenClaw `2026.12.3` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.12.1`; this does
 not establish the runtime version of an installed Gateway.
@@ -916,7 +916,10 @@ Cancelled cards include a reason when evidenced by the host's stable `restart`
 or `superseded` stop reason or its typed restart abort error. A generic abort says
 `Task cancelled; reason unavailable.` It does not attribute cancellation to a
 person. Failed cards describe the recorded timeout, agent failure, turn dispatch
-failure, reply delivery failure, or failed subagent. Explicit timeout facts take
+failure, reply delivery failure, or failed subagent. For a classified provider
+failure, the card uses recognized codes from the parent run's error observation.
+If the provider request was sent and its outcome is unknown, the card asks the
+reader to check for completed work before retrying. Explicit timeout facts take
 precedence over a mechanical abort. These notes use the existing Markdown and
 explanation payload. Raw exceptions and arbitrary reason text stay out of the card.
 
@@ -978,6 +981,10 @@ continues to fence observation.
 An unprovenanced human correction retires unadopted continuation ownership,
 including during the original run: the transcript API does not prove same-run
 steer adoption on user rows. Later original-run tools alone cannot establish it.
+When a fresh Mattermost turn starts, a previously published card that has lost
+continuation ownership and has no active tracked child is marked Incomplete if
+it is still In progress. The card records that progress tracking ended and
+preserves the last known checklist.
 
 In progress streaming mode, the host may offer its `adoptProgressDraft`
 capability on a waiting reply. The plugin transfers only a confirmed, bot-owned
@@ -1037,6 +1044,14 @@ fallback. Stored Markdown remains canonical for recovery and companion-disabled
 clients. Oversized work snapshots retain Markdown rather than exceeding native
 text budgets. Native client compatibility and the pending fresh inbound
 production check are documented in [collapsible work details](docs/collapsible-progress.md).
+
+Set `channels.mattermost.streaming.progress.commentary` to `true` in progress
+mode to publish completed assistant commentary as a regular reply as it arrives.
+These posts preserve Markdown and stay in the source thread. Later Activity and
+final delivery wait for earlier commentary to settle. This option follows source
+reply policy and is available as an account-level override. With commentary
+disabled, tool progress can still show a transient preamble, but yielding work
+does not turn that preamble into a persistent status reply.
 
 ### Task-card ordering and late-plan handoff
 
@@ -1154,8 +1169,8 @@ The package build bundles plugin-owned TypeScript only. OpenClaw Plugin SDK,
 the plugin's declared runtime dependencies. This keeps OpenClaw core code and
 state migrations out of the plugin artifact.
 
-This release targets the published OpenClaw `2026.11.13` SDK and requires host
-and plugin API `>=2026.11.13`. Earlier hosts are not covered by this build's
+This release targets the published OpenClaw `2026.12.3` SDK and requires host
+and plugin API `>=2026.12.3`. Earlier hosts are not covered by this build's
 compatibility checks. The build verifies every emitted SDK subpath and named
 binding against the exact dev dependency in this checkout's `node_modules`;
 linked host checkouts and Gateway host overrides are not used.
@@ -1177,7 +1192,15 @@ changes in this repo's `src/`. Recheck the downstream command, callback,
 reaction, and trigger-cap behavior when upstream touches the corresponding
 files.
 
-### OpenClaw 2026.11.13 adaptation
+### OpenClaw 2026.12.3 adaptation
+
+This release builds against the exact published SDK for `v2026.12.3`
+(`c690870c055d6fa0c7b421b5e95ed207b2f79704`). It retains the 12.1
+prepared-run callback and nullable model default handling. The
+[12.3 upstream review](docs/upstream-2026.12.3.md) records which downstream
+patches were carried forward and which ingress paths changed.
+
+### Previous OpenClaw 2026.11.13 adaptation
 
 The artifact, exact published SDK, minimum host and plugin API target upstream
 `v2026.11.13` (`4325eea797d92cc7782964e0c4a6f1c48a9b0ab0`). Legacy attachments
@@ -1327,10 +1350,13 @@ existing notification behavior; mentions added only by editing those ordinary
 previews remain subject to Mattermost's edit notification semantics.
 
 Automatic tool progress is transient. Block boundaries retire tool previews
-instead of preserving them as assistant text; terminal cleanup also removes
-unadopted progress after silent completion, execution failure or a status notice.
-Assistant prose, durable task cards and host-owned continuation drafts keep
-their existing ownership.
+instead of preserving them as assistant text. When a text-only waiting status
+matches the headline of a silent progress preview in the same thread, the plugin
+finalizes that post in place and clears its transient work details. The status
+keeps the original post ID and silent notification setting. Other unadopted
+tool previews are removed after silent completion, execution failure or a status
+notice. Assistant prose, durable task cards and host-owned continuation drafts
+keep their existing ownership.
 
 Owned preview cleanup makes at most two DELETE attempts within a ten-second
 budget. After a transient error it reads back the post before retrying; a
@@ -1512,7 +1538,7 @@ shared Mattermost contract tests and the downstream behavior tests.
 ### Test status against the published npm SDK
 
 This repo builds and tests against the published `openclaw` npm package
-(`2026.11.13`), not the OpenClaw monorepo checkout. One category of tests
+(`2026.12.3`), not the OpenClaw monorepo checkout. One category of tests
 behaves differently from the monorepo for that reason:
 
 - Ten suites import test-only Plugin SDK subpaths (`channel-test-helpers`,

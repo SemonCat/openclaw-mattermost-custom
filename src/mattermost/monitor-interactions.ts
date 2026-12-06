@@ -1,5 +1,6 @@
 // Mattermost plugin module registers interactive callback transport handling.
 import { resolveHumanDelayConfig } from "openclaw/plugin-sdk/agent-runtime";
+import type { ResolvedChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
 import { parseMattermostQuestionContext } from "../normalize.js";
 import { resolveMattermostAccount } from "./accounts.js";
@@ -23,7 +24,7 @@ import {
   pinMattermostMonitorConfig,
   resolveMattermostInteractionReplyRootId,
 } from "./monitor-context.js";
-import { buildMattermostEventPlan } from "./monitor-event-plan.js";
+import { buildMattermostEventPlan, type MattermostEventPlan } from "./monitor-event-plan.js";
 import type { MattermostModelPickerInteractionHandler } from "./monitor-model-picker.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
 import { deliverMattermostReplyPayload } from "./reply-delivery.js";
@@ -36,6 +37,11 @@ import { handleMattermostPreviewStop } from "./preview-stop.js";
 type MattermostInteractionDispatch = NonNullable<
   Parameters<typeof createMattermostInteractionHandler>[0]["handleInteraction"]
 >;
+type AdmittedButtonTurn = {
+  cfg: MattermostMonitorContext["cfg"];
+  eventPlan: MattermostEventPlan;
+  channelIngress: ResolvedChannelMessageIngress;
+};
 
 function createMattermostQuestionInteractionHandler(
   monitor: MattermostMonitorContext,
@@ -160,7 +166,7 @@ export function registerMattermostInteractions(params: {
     },
     log: (message) => runtime.error?.(message),
   });
-  const interactionOptions: Parameters<typeof createMattermostInteractionProcessor>[0] = {
+  const interactionOptions: Parameters<typeof createMattermostInteractionProcessor<AdmittedButtonTurn>>[0] = {
     client,
     botUserId,
     accountId: account.accountId,
@@ -178,7 +184,7 @@ export function registerMattermostInteractions(params: {
       (await handleApprovalInteraction(interaction)) ??
       (await handleQuestionInteraction(interaction)) ??
       (await params.handleModelPickerInteraction(interaction)),
-    authorizeButtonClick: async ({ payload }) => {
+    authorizeButtonClick: async ({ payload, post, actionId, bindTurn }) => {
       const eventMonitor = pinMattermostMonitorConfig(monitor);
       const { cfg } = eventMonitor;
       const isAgentCallback = payload.context?.oc_callback === 1;
@@ -204,6 +210,25 @@ export function registerMattermostInteractions(params: {
         cfg,
         surface: "mattermost",
       });
+      const inbound = core.channel.inbound;
+      const gatewayIngress =
+        bindTurn &&
+        post.channel_id === payload.channel_id &&
+        typeof inbound?.buildContext === "function" &&
+        typeof inbound.ingress?.resolveStable === "function"
+          ? inbound.ingress
+          : undefined;
+      const eventPlan = gatewayIngress && channelInfo?.type
+        ? await buildMattermostEventPlan({ ...eventMonitor, account: currentAccount }, {
+            channelId: payload.channel_id,
+            senderId: payload.user_id,
+            postId: post.id || payload.post_id,
+            threadRootId: post.root_id,
+            channelInfo,
+            dropLabel: "button turn admission",
+          })
+        : undefined;
+      const selectedValue = payload.context?.selected_option;
       const decision = await authorizeMattermostCommandInvocation({
         account: currentAccount,
         cfg,
@@ -214,9 +239,29 @@ export function registerMattermostInteractions(params: {
         readStoreAllowFrom: pairing.readAllowFromStore,
         allowTextCommands,
         hasControlCommand: false,
+        ...(eventPlan && gatewayIngress && eventPlan.route.accountId === currentAccount.accountId ? {
+          threadId: eventPlan.thread.effectiveReplyToId,
+          contextBinding: {
+            agentId: eventPlan.route.agentId,
+            sessionKey: eventPlan.thread.sessionKey,
+            messageId: buildMattermostButtonInteractionMessageSid({
+              postId: payload.post_id,
+              actionId,
+              selectedValue: typeof selectedValue === "string" ? selectedValue : undefined,
+            }),
+            nativeChannelId: payload.channel_id,
+            inboundEventKind: "user_request",
+          },
+          resolveStableIngress: (input) => gatewayIngress.resolveStable(input),
+        } : {}),
       });
       if (decision.ok) {
-        return { ok: true as const };
+        return {
+          ok: true as const,
+          ...(eventPlan && decision.channelIngress
+            ? { admitted: { cfg, eventPlan, channelIngress: decision.channelIngress } }
+            : {}),
+        };
       }
       return {
         ok: false as const,
@@ -225,7 +270,10 @@ export function registerMattermostInteractions(params: {
         },
       };
     },
-    resolveSessionKey: async ({ channelId, userId, post }) => {
+    resolveSessionKey: async ({ channelId, userId, post, admitted }) => {
+      if (admitted) {
+        return admitted.eventPlan.thread.sessionKey;
+      }
       const eventMonitor = pinMattermostMonitorConfig(monitor);
       const eventPlan = await buildMattermostEventPlan(eventMonitor, {
         channelId,
@@ -240,7 +288,9 @@ export function registerMattermostInteractions(params: {
       return eventPlan.thread.sessionKey;
     },
     dispatchButtonClick: async (button) => {
-      const eventMonitor = pinMattermostMonitorConfig(monitor);
+      const eventMonitor = button.admitted
+        ? { ...monitor, cfg: button.admitted.cfg }
+        : pinMattermostMonitorConfig(monitor);
       const { cfg } = eventMonitor;
       const sourcePostId = button.post.id || button.postId;
       const interactionMessageSid = buildMattermostButtonInteractionMessageSid({
@@ -248,7 +298,7 @@ export function registerMattermostInteractions(params: {
         actionId: button.actionId,
         selectedValue: button.selectedValue,
       });
-      const eventPlan = await buildMattermostEventPlan(eventMonitor, {
+      const eventPlan = button.admitted?.eventPlan ?? await buildMattermostEventPlan(eventMonitor, {
         channelId: button.channelId,
         senderId: button.userId,
         postId: sourcePostId,
@@ -273,9 +323,10 @@ export function registerMattermostInteractions(params: {
         GroupSubject: kind !== "direct" ? channelDisplay || button.channelId : undefined,
         SenderName: button.userName,
         MessageSid: interactionMessageSid,
+        Timestamp: Date.now(),
         WasMentioned: true,
         CommandAuthorized: false,
-      });
+      }, button.admitted?.channelIngress);
       const { deliveryBarrier, replyOptions, replyPipeline, tableMode, textLimit } =
         eventPlan.createReplyPlan();
       await core.channel.inbound.dispatch({

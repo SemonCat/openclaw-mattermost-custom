@@ -133,6 +133,7 @@ const MattermostStreamingProgressSchema = z
     maxLines: z.number().int().positive().optional(),
     maxLineChars: z.number().int().positive().optional(),
     toolProgress: z.boolean().optional(),
+    commentary: z.boolean().optional(),
     commandText: z.enum(["raw", "status"]).optional(),
   })
   .strict();

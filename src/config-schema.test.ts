@@ -80,13 +80,14 @@ describe("MattermostConfigSchema", () => {
           label: "Shelling",
           maxLines: 4,
           toolProgress: false,
+          commentary: true,
           commandText: "status",
         },
         preview: { commandText: "raw" },
       },
       accounts: {
         quiet: {
-          streaming: { mode: "off" },
+          streaming: { mode: "off", progress: { commentary: false } },
         },
       },
     });

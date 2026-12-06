@@ -65,8 +65,8 @@ export type MattermostInteractionResponse = {
   ephemeral_text?: string;
 };
 
-export type MattermostInteractionAuthorizationResult =
-  | { ok: true }
+export type MattermostInteractionAuthorizationResult<TAdmitted = undefined> =
+  | { ok: true; admitted?: TAdmitted }
   | { ok: false; statusCode?: number; response?: MattermostInteractionResponse };
 
 export type MattermostInteractiveButtonInput = {
@@ -106,7 +106,7 @@ type MattermostInteractionCallback = (opts: {
   post: MattermostPost;
 }) => Promise<MattermostInteractionResponse | null>;
 
-type MattermostInteractionHandlerOptions = {
+type MattermostInteractionHandlerOptions<TAdmitted = undefined> = {
   client: MattermostClient;
   botUserId: string;
   accountId: string;
@@ -117,6 +117,7 @@ type MattermostInteractionHandlerOptions = {
     channelId: string;
     userId: string;
     post: MattermostPost;
+    admitted?: TAdmitted;
   }) => Promise<string>;
   handleInteraction?: MattermostInteractionCallback;
   /** Handle a short-lived trigger before durable admission (for example, opening a dialog). */
@@ -128,7 +129,9 @@ type MattermostInteractionHandlerOptions = {
   authorizeButtonClick?: (opts: {
     payload: MattermostInteractionPayload;
     post: MattermostPost;
-  }) => Promise<MattermostInteractionAuthorizationResult>;
+    actionId: string;
+    bindTurn: boolean;
+  }) => Promise<MattermostInteractionAuthorizationResult<TAdmitted>>;
   dispatchButtonClick?: (opts: {
     channelId: string;
     userId: string;
@@ -139,6 +142,7 @@ type MattermostInteractionHandlerOptions = {
     callbackValue?: string;
     postId: string;
     post: MattermostPost;
+    admitted?: TAdmitted;
   }) => Promise<void>;
   /** Persist after validation and authorization. HTTP 200 is sent only after this resolves. */
   admitInteraction?: (
@@ -692,8 +696,8 @@ async function deliverInteractionResponse(params: {
 }
 
 /** Process a previously validated callback. Safe to invoke from the durable interaction drain. */
-export function createMattermostInteractionProcessor(
-  params: MattermostInteractionHandlerOptions,
+export function createMattermostInteractionProcessor<TAdmitted>(
+  params: MattermostInteractionHandlerOptions<TAdmitted>,
 ): MattermostInteractionProcessor {
   const { accountId, client, log } = params;
   const core = getMattermostRuntime();
@@ -719,8 +723,11 @@ export function createMattermostInteractionProcessor(
       context: interaction.context,
     };
     const post = interaction.post as MattermostPost;
+    let admitted: TAdmitted | undefined;
     if (params.authorizeButtonClick) {
-      const authorization = await params.authorizeButtonClick({ payload, post });
+      const authorization = await params.authorizeButtonClick({
+        payload, post, actionId: interaction.actionId, bindTurn: true,
+      });
       if (!authorization.ok) {
         await deliverInteractionResponse({
           client,
@@ -732,6 +739,7 @@ export function createMattermostInteractionProcessor(
         });
         return;
       }
+      admitted = authorization.admitted;
     }
 
     if (params.handleInteraction) {
@@ -759,6 +767,7 @@ export function createMattermostInteractionProcessor(
             channelId: payload.channel_id,
             userId: payload.user_id,
             post,
+            ...(admitted === undefined ? {} : { admitted }),
           })
         : `agent:main:mattermost:${accountId}:${payload.channel_id}`;
       core.system.enqueueSystemEvent(eventLabel, {
@@ -798,6 +807,7 @@ export function createMattermostInteractionProcessor(
           ...(interaction.context.oc_callback === 1 ? { callbackValue: interaction.context.callback_data as string } : {}),
           postId: payload.post_id,
           post,
+          ...(admitted === undefined ? {} : { admitted }),
         });
       } catch (error) {
         // Preserve the released callback contract: agent dispatch failure is logged,
@@ -810,8 +820,8 @@ export function createMattermostInteractionProcessor(
 
 // ── HTTP handler ───────────────────────────────────────────────────────
 
-export function createMattermostInteractionHandler(
-  params: MattermostInteractionHandlerOptions,
+export function createMattermostInteractionHandler<TAdmitted>(
+  params: MattermostInteractionHandlerOptions<TAdmitted>,
 ): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   const { client, accountId, log } = params;
   const core = getMattermostRuntime();
@@ -1062,11 +1072,14 @@ export function createMattermostInteractionHandler(
         `post=${payload.post_id} channel=${payload.channel_id}`,
     );
 
+    let admitted: TAdmitted | undefined;
     if (params.authorizeButtonClick) {
       try {
         const authorization = await params.authorizeButtonClick({
           payload,
           post: originalPost,
+          actionId,
+          bindTurn: !params.admitInteraction,
         });
         if (!authorization.ok) {
           res.statusCode = authorization.statusCode ?? 200;
@@ -1080,6 +1093,7 @@ export function createMattermostInteractionHandler(
           );
           return;
         }
+        admitted = authorization.admitted;
       } catch (err) {
         log?.(`mattermost interaction: authorization failed: ${String(err)}`);
         res.statusCode = 500;
@@ -1196,6 +1210,7 @@ export function createMattermostInteractionHandler(
             channelId: payload.channel_id,
             userId: payload.user_id,
             post: originalPost,
+            ...(admitted === undefined ? {} : { admitted }),
           })
         : `agent:main:mattermost:${accountId}:${payload.channel_id}`;
 
@@ -1243,6 +1258,7 @@ export function createMattermostInteractionHandler(
           ...(contextWithoutToken.oc_callback === 1 ? { callbackValue: contextWithoutToken.callback_data as string } : {}),
           postId: payload.post_id,
           post: originalPost,
+          ...(admitted === undefined ? {} : { admitted }),
         });
       } catch (err) {
         log?.(`mattermost interaction: dispatchButtonClick failed: ${String(err)}`);

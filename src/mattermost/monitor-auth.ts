@@ -85,6 +85,7 @@ type MattermostCommandAuthDecision =
   | {
       ok: true;
       commandAuthorized: boolean;
+      channelIngress?: Awaited<ReturnType<typeof resolveMattermostMonitorInboundAccess>>;
       channelInfo: MattermostChannel;
       kind: "direct" | "group" | "channel";
       chatType: "direct" | "group" | "channel";
@@ -253,6 +254,9 @@ export async function authorizeMattermostCommandInvocation(params: {
   readStoreAllowFrom?: () => Promise<Array<string | number>>;
   allowTextCommands: boolean;
   hasControlCommand: boolean;
+  threadId?: string;
+  contextBinding?: ChannelIngressContextBinding;
+  resolveStableIngress?: typeof resolveStableChannelMessageIngress;
 }): Promise<MattermostCommandAuthDecision> {
   const {
     account,
@@ -304,6 +308,9 @@ export async function authorizeMattermostCommandInvocation(params: {
     hasControlCommand,
     eventKind: "native-command",
     mayPair: true,
+    threadId: params.threadId,
+    contextBinding: params.contextBinding,
+    resolveStableIngress: params.resolveStableIngress,
   });
   const denyReason = resolveMattermostCommandDenyReason({
     decision: ingress.ingress,
@@ -328,6 +335,7 @@ export async function authorizeMattermostCommandInvocation(params: {
   return {
     ok: true,
     commandAuthorized: ingress.commandAccess.authorized,
+    ...(params.contextBinding ? { channelIngress: ingress } : {}),
     channelInfo,
     kind,
     chatType,

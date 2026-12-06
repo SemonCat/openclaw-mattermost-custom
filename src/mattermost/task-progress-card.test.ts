@@ -761,6 +761,30 @@ describe("Mattermost durable task progress card", () => {
     { data: { aborted: true, stopReason: "shutdown" }, status: "Cancelled", note: "Task cancelled; reason unavailable." },
     { data: { aborted: true, stopReason: "timeout", status: "timed_out", timeoutPhase: "provider" }, status: "Failed", note: "Task failed: the run timed out." },
     { data: { aborted: true, timeoutPhase: "tool_execution" }, status: "Failed", note: "Task failed: the run timed out." },
+    {
+      data: { phase: "error", errorObservation: { failoverReason: "rate_limit" } },
+      status: "Failed", note: "Task failed: the AI service rate-limited the request.",
+    },
+    {
+      data: { phase: "error", errorObservation: { providerRuntimeFailureKind: "dns" } },
+      status: "Failed", note: "Task failed: OpenClaw could not resolve the AI service address.",
+    },
+    {
+      data: { phase: "error", errorObservation: { providerErrorCode: "api_key_expired", failoverReason: "auth" } },
+      status: "Failed", note: "Task failed: the AI service API key has expired.",
+    },
+    {
+      data: {
+        phase: "error",
+        errorObservation: {
+          providerErrorCode: "SECRET_CODE",
+          failoverReason: "SECRET_REASON",
+          providerRuntimeFailureKind: "SECRET_KIND",
+          providerErrorMessagePreview: "SECRET_PREVIEW",
+        },
+      },
+      status: "Failed", note: "Task failed during the agent run. Further details are unavailable.",
+    },
     { data: { phase: "error", error: "SECRET_DIAGNOSTIC" }, status: "Failed", note: "Task failed during the agent run. Further details are unavailable." },
   ])("explains only evidenced parent termination: $note ($data)", async ({ data, status, note }) => {
     const request = vi.fn<MattermostClient["request"]>(async () => ({ id: "card" }) as never);

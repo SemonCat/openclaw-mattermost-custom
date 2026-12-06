@@ -65,21 +65,25 @@ export async function pinMattermostExplicitDefaultModelSelection(
   }
 
   const data = params.modelsData ?? (await buildModelsProviderData(params.cfg, params.agentId));
+  const { resolvedDefault } = data;
+  if (!resolvedDefault) {
+    return { pinned: false };
+  }
   const resolved = resolveModelRefFromString({
     cfg: params.cfg,
     raw: rawRequested,
-    defaultProvider: data.resolvedDefault.provider,
+    defaultProvider: resolvedDefault.provider,
     aliasIndex: buildModelAliasIndex({
       cfg: params.cfg,
-      defaultProvider: data.resolvedDefault.provider,
+      defaultProvider: resolvedDefault.provider,
       agentId: params.agentId,
     }),
   });
   const requested = resolved?.ref;
   if (
     !requested ||
-    requested.provider !== normalizeProviderId(data.resolvedDefault.provider) ||
-    requested.model !== data.resolvedDefault.model
+    requested.provider !== normalizeProviderId(resolvedDefault.provider) ||
+    requested.model !== resolvedDefault.model
   ) {
     return { pinned: false };
   }

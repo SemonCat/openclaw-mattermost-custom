@@ -85,6 +85,9 @@ function fixture(
       calls.push({ path, method: init?.method ?? "GET", body });
       if (path.split("?")[0] === "/posts") {
         const post = { ...body, id: `post-${++nextPostId}`, user_id: "bot" } as MattermostPost;
+        if (path === "/posts?silent=true") {
+          post.props = { ...post.props, silent_notification: true };
+        }
         posts.set(post.id, post);
         return post as T;
       }
@@ -348,7 +351,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       const f = fixture("off");
 
       await expect(f.run(async ({ replyOptions }) => {
-        replyOptions?.onAgentRunStart?.("already-started");
+        replyOptions?.onPreparedAgentRunStart?.({ runId: "already-started", transcriptStart: null });
         throw conflict;
       })).rejects.toBe(conflict);
 
@@ -551,7 +554,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       ];
       try {
         await f.run(async (params) => {
-          params.replyOptions?.onAgentRunStart?.("progress-run");
+          params.replyOptions?.onPreparedAgentRunStart?.({ runId: "progress-run", transcriptStart: null });
           await params.replyOptions?.onPlanUpdate?.({ source: "openclaw",
             steps: outcome === "completed" ? steps.map(({ step }) => ({ step, status: "completed" })) : steps });
           transcript({ role: "toolResult", __openclaw: { runId: "progress-run" },
@@ -622,10 +625,11 @@ describe("Mattermost monitor streaming boundaries", () => {
   );
 
   it.each([
-    { beforeCleanup: false, surface: "nested" },
-    { beforeCleanup: true, surface: "nested" },
-    { beforeCleanup: false, surface: "wrapped" },
-  ])("updates the yielded task card across separated exec wakes (before cleanup: $beforeCleanup, save: $surface)", async ({ beforeCleanup, surface }) => {
+    { beforeCleanup: false, surface: "nested", prepared: false },
+    { beforeCleanup: true, surface: "nested", prepared: false },
+    { beforeCleanup: false, surface: "wrapped", prepared: false },
+    { beforeCleanup: false, surface: "wrapped", prepared: true },
+  ])("updates the yielded task card across separated exec wakes (before cleanup: $beforeCleanup, save: $surface, prepared session: $prepared)", async ({ beforeCleanup, surface, prepared }) => {
     vi.useFakeTimers();
     const f = fixture("off");
     type Events = MattermostMonitorContext["core"]["events"];
@@ -634,6 +638,7 @@ describe("Mattermost monitor streaming boundaries", () => {
     const receipt = Promise.withResolvers<"completed">();
     const target = { agentId: "main", sessionId: "test-session",
       sessionKey: "agent:main:mattermost:channel:channel-1:thread:thread-1" };
+    if (prepared) f.monitor.core.agent.session.getSessionEntry = () => undefined;
     const getPendingExecContinuations = vi.fn((scope: typeof target & { runId: string }) =>
       scope.runId === "first-exec-wake" ? [receipt.promise] : []);
     const events: Events & { getPendingExecContinuations: typeof getPendingExecContinuations } = {
@@ -714,7 +719,10 @@ describe("Mattermost monitor streaming boundaries", () => {
         emit({ role: "user", content: [], __openclaw: {
           senderId: "user-1", transport: { channel: "mattermost", messageId: "source-post" },
         } });
-        replyOptions?.onAgentRunStart?.("original-run");
+        const transcriptStart = prepared
+          ? { ...target, storePath: "/sessions.db", generation: null, maxSeq: null }
+          : null;
+        replyOptions?.onPreparedAgentRunStart?.({ runId: "original-run", transcriptStart });
         await replyOptions?.onPlanUpdate?.({ source: "openclaw", steps: [...plan(0)] });
         yieldRun("original-run");
         if (beforeCleanup) firstWake();
@@ -768,6 +776,85 @@ describe("Mattermost monitor streaming boundaries", () => {
     }
   });
 
+  it.each(["waiting", "active child", "no new run"] as const)("settles prior card and fresh reply for %s", async (boundary) => {
+    const f = fixture("off");
+    type Events = MattermostMonitorContext["core"]["events"];
+    const agents = new Set<Parameters<Events["onAgentEvent"]>[0]>();
+    const events = {
+      onSessionTranscriptUpdate: () => () => {},
+      onAgentEvent: (listener: Parameters<Events["onAgentEvent"]>[0]) => {
+        agents.add(listener);
+        return () => { agents.delete(listener); };
+      },
+    };
+    f.monitor.core.events = events;
+    const continuation = createMattermostTaskCardContinuation({ events, log: vi.fn() });
+    f.monitor.taskCardContinuation = continuation;
+    normalSend.mockImplementation(async (_to, message) => {
+      const post = await f.monitor.client.request<MattermostPost>("/posts", {
+        method: "POST",
+        body: JSON.stringify({ channel_id: "channel-1", root_id: "thread-1", message }),
+      });
+      return { messageId: post.id, channelId: "channel-1" };
+    });
+    try {
+      await f.run(async ({ replyOptions }) => {
+        replyOptions?.onPreparedAgentRunStart?.({ runId: "original-run", transcriptStart: null });
+        await replyOptions?.onPlanUpdate?.({
+          steps: [{ step: "Verify scheduled run", status: "in_progress" }],
+        });
+        if (boundary === "active child") {
+          await replyOptions?.onVisibleWorkSessions?.([{ sessionKey: "child-session" }]);
+        }
+        for (const listener of agents) listener({
+          runId: "original-run", stream: "lifecycle",
+          sessionKey: "agent:main:mattermost:channel:channel-1:thread:thread-1",
+          data: { phase: "end", yielded: true, livenessState: "paused", stopReason: "end_turn" },
+        });
+      });
+      expect(f.posts.get("post-1")?.message).toContain("Task progress · In progress");
+
+      await f.run(async (params) => {
+        if (boundary !== "no new run") {
+          params.replyOptions?.onPreparedAgentRunStart?.({ runId: "followup-run", transcriptStart: null });
+        }
+        await f.final(params, "Here is the status.");
+      }, undefined, {
+        id: "followup-post", channel_id: "channel-1", user_id: "user-1", message: "Any update?",
+      });
+
+      const trackingEnded = boundary === "waiting";
+      await vi.waitFor(() => expect(f.posts.get("post-1")?.props?.openclaw_task_progress)
+        .toMatchObject({
+          status: trackingEnded ? "incomplete" : "in_progress",
+          steps: [{ step: "Verify scheduled run", status: "in_progress" }],
+        }));
+      expect(f.posts.get("post-2")?.message).toBe("Here is the status.");
+      const writes = f.calls.filter(({ path }) => path.startsWith("/posts"));
+      expect(writes.map(({ path, method }) => [method, path])).toEqual([
+        ["POST", "/posts?silent=true"],
+        ...(boundary === "no new run" ? [] : [["PUT", "/posts/post-1/patch"]]),
+        ["POST", "/posts"],
+      ]);
+      if (boundary === "no new run") {
+        await f.run(async (params) => {
+          params.replyOptions?.onPreparedAgentRunStart?.({ runId: "fresh-run", transcriptStart: null });
+          await f.final(params, "I’ll check again.");
+        }, undefined, {
+          id: "fresh-post", channel_id: "channel-1", user_id: "user-1", message: "Please check again.",
+        });
+        expect(f.posts.get("post-1")?.message).toContain("Task progress · Incomplete");
+        expect(f.calls.filter(({ path }) => path.startsWith("/posts"))
+          .slice(writes.length).map(({ path, method }) => [method, path])).toEqual([
+          ["PUT", "/posts/post-1/patch"],
+          ["POST", "/posts"],
+        ]);
+      }
+    } finally {
+      continuation.stop();
+    }
+  });
+
   it.each([
     "no-receipt", "wrong-run", "wrong-transcript", "tool-error", "not-pending",
     "paused", "foreign-parent", "foreign-incarnation", "missing-incarnation",
@@ -795,7 +882,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       sessionKey === child ? entry : { sessionId: parentSessionId }
     ) as never;
     await f.run(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("progress-run");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "progress-run", transcriptStart: null });
       if (boundary !== "no-plan") await params.replyOptions?.onPlanUpdate?.({
         steps: [{ step: "Implement", status: "in_progress" }],
       });
@@ -837,7 +924,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       return undefined;
     };
     await f.run(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("parent-run");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "parent-run", transcriptStart: null });
       await params.replyOptions?.onVisibleWorkSessions?.([], { createdSessionKey: child });
       expect(f.posts.get("post-1")?.message).toContain("Review API · Queued");
       expect(f.posts.get("post-1")?.props?.openclaw_mattermost).toMatchObject({ kind: "subagent_progress" });
@@ -859,7 +946,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       } }] as never;
     };
     await f.run(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("plain-parent");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "plain-parent", transcriptStart: null });
       await f.final(params, "Visible final");
     });
     expect(sequence).toEqual(["final", "discovery"]);
@@ -883,7 +970,7 @@ describe("Mattermost monitor streaming boundaries", () => {
           : { sessionId: "test-session" }
       ) as never;
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("parent-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "parent-run", transcriptStart: null });
         if (boundary === "after-commentary") {
           await params.replyOptions?.onPartialReply?.({ text: "Early commentary" });
           await vi.advanceTimersByTimeAsync(1200);
@@ -936,7 +1023,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       if (failure === "publish") f.monitor.client.request = async () => { throw new Error("REST unavailable"); };
       let childExecuted = false;
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("parent-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "parent-run", transcriptStart: null });
         await expect(Promise.resolve(params.replyOptions?.onVisibleWorkSessions?.([],
           { createdSessionKey: "child" }))).resolves.toBeUndefined();
         childExecuted = true;
@@ -969,7 +1056,7 @@ describe("Mattermost monitor streaming boundaries", () => {
         expect(JSON.stringify(f.calls)).not.toContain("openclawstop");
       };
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("run-without-stop");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "run-without-stop", transcriptStart: null });
         await params.replyOptions?.onPlanUpdate?.({
           steps: [{ step: "Inspect", status: "in_progress" }],
         });
@@ -1039,7 +1126,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       };
       try {
         await f.run(async (params) => {
-          params.replyOptions?.onAgentRunStart?.("initial-run");
+          params.replyOptions?.onPreparedAgentRunStart?.({ runId: "initial-run", transcriptStart: null });
           await params.replyOptions?.onPlanUpdate?.({
             source: "openclaw", steps: [{ step: "Verify candidate", status: "completed" }],
           });
@@ -1085,7 +1172,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       f.monitor.account.config.streaming!.progress!.toolProgress = true;
       setInteractionSecret("default", "test-token");
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("retained-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "retained-run", transcriptStart: null });
         await params.replyOptions?.onPlanUpdate?.({
           steps: [{ step: "Inspect", status: "in_progress" }],
         });
@@ -1190,7 +1277,7 @@ describe("Mattermost monitor streaming boundaries", () => {
         messageId: "final-post", channelId: "channel-1",
       }) as never);
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("completed-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "completed-run", transcriptStart: null });
         await params.replyOptions?.onPlanUpdate?.({
           steps: [{ step: "Inspect", status: "in_progress" }],
         });
@@ -1292,7 +1379,7 @@ describe("Mattermost monitor streaming boundaries", () => {
     };
     try {
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("initial-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "initial-run", transcriptStart: null });
         if (outcome !== "no-plan") await params.replyOptions?.onPlanUpdate?.({
           source: "openclaw",
           steps: plan.map((step, i) => ({ step, status: i < 2 ? "completed" : "in_progress" })),
@@ -1436,7 +1523,7 @@ describe("Mattermost monitor streaming boundaries", () => {
         },
       } as never;
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("run-plan-cancel");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "run-plan-cancel", transcriptStart: null });
         if (boundary === "after-commentary") {
           await params.replyOptions?.onPartialReply?.({ text: "Early commentary" });
           await vi.advanceTimersByTimeAsync(1200);
@@ -1466,6 +1553,61 @@ describe("Mattermost monitor streaming boundaries", () => {
     },
   );
 
+  it("records a post-dispatch provider failure on the task card above the error reply", async () => {
+    const f = fixture("off");
+    type AgentListener = Parameters<MattermostMonitorContext["core"]["events"]["onAgentEvent"]>[0];
+    let onAgentEvent: AgentListener | undefined;
+    f.monitor.core.events = {
+      onAgentEvent: (listener: AgentListener) => {
+        onAgentEvent = listener;
+        return () => { onAgentEvent = undefined; };
+      },
+    } as never;
+    normalSend.mockImplementationOnce(async (_to, text) => {
+      const post = await f.monitor.client.request<MattermostPost>("/posts", {
+        method: "POST",
+        body: JSON.stringify({ channel_id: "channel-1", root_id: "thread-1", message: text }),
+      });
+      return { channelId: "channel-1", messageId: post.id };
+    });
+    const errorReply = "The AI request was sent, but its outcome could not be confirmed.";
+
+    await f.run(async (params) => {
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "provider-failure", transcriptStart: null });
+      await params.replyOptions?.onPlanUpdate?.({
+        steps: [
+          { step: "Inspect", status: "completed" },
+          { step: "Implement", status: "in_progress" },
+        ],
+      });
+      onAgentEvent?.({
+        runId: "provider-failure", stream: "lifecycle", data: {
+          phase: "error",
+          error: "SECRET_DIAGNOSTIC",
+          errorObservation: {
+            providerErrorCode: "PROVIDER_POST_DISPATCH_AMBIGUITY",
+            providerRuntimeFailureKind: "unclassified",
+          },
+        },
+      });
+      params.dispatcher.sendFinalReply({ text: errorReply, isError: true });
+      await params.dispatcher.waitForIdle();
+    });
+
+    expect(f.calls.filter((call) => call.method === "POST" && call.path.startsWith("/posts")).map(
+      (call) => call.path,
+    )).toEqual(["/posts?silent=true", "/posts"]);
+    expect(f.calls.at(-1)?.path).toBe("/posts/post-1/patch");
+    const card = f.posts.get("post-1");
+    expect(card?.message).toContain("Task progress · Failed");
+    expect(card?.message).toContain("- [x] Inspect");
+    expect(card?.message).toContain("Task failed: the AI request was sent, but its outcome is unknown. Check for completed work before retrying.");
+    expect(card?.message).not.toContain("SECRET_DIAGNOSTIC");
+    expect(card?.props?.openclaw_task_progress).toMatchObject({ status: "failed", source_message: card?.message });
+    expect(f.posts.get("post-2")?.message).toBe(errorReply);
+    expect(normalSend).toHaveBeenCalledOnce();
+  });
+
   it("records a Gateway restart on the original task card after clearing transient progress", async () => {
     vi.useFakeTimers();
     const f = fixture("progress");
@@ -1475,7 +1617,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       code: "OPENCLAW_RESTART_ABORT",
     });
     await expect(f.run(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("interrupted-run");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "interrupted-run", transcriptStart: null });
       await params.replyOptions?.onPlanUpdate?.({
         steps: [
           { step: "Inspect", status: "completed" },
@@ -1530,7 +1672,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       Object.assign(f.posts.get("original-card")!.props!.openclaw_mattermost!, { requester });
     }
     await f.run(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("resume-run");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "resume-run", transcriptStart: null });
       await params.replyOptions?.onPlanUpdate?.({
         steps: [
           { step: "Inspect", status: "completed" },
@@ -1626,7 +1768,7 @@ describe("Mattermost monitor streaming boundaries", () => {
         });
       }
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("new-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "new-run", transcriptStart: null });
         await params.replyOptions?.onPlanUpdate?.({
           steps: [{ step: "New work", status: "completed" }],
         });
@@ -1682,7 +1824,7 @@ describe("Mattermost monitor streaming boundaries", () => {
     };
     try {
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.(runId);
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId, transcriptStart: null });
         transcript({ role: "user", __openclaw: {
           senderId: "user-1", transport: { channel: "mattermost", messageId: inbound.id },
         } });
@@ -1716,7 +1858,7 @@ describe("Mattermost monitor streaming boundaries", () => {
         expect(f.posts.get("original-card")?.message).toContain("Task progress · Cancelled");
         f.posts.set(inbound.id, inbound);
         await f.run(async (params) => {
-          params.replyOptions?.onAgentRunStart?.("next-resume");
+          params.replyOptions?.onPreparedAgentRunStart?.({ runId: "next-resume", transcriptStart: null });
           await params.replyOptions?.onVisibleWorkSessions?.([{
             sessionKey: "agent:main:subagent:check", label: "Check", status: "done",
           }]);
@@ -1848,7 +1990,7 @@ describe("Mattermost monitor streaming boundaries", () => {
     });
     try {
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.(runId);
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId, transcriptStart: null });
         await params.replyOptions?.onToolStart?.({ name: "exec", phase: "start", toolCallId: "exec-call" });
         emit({
           role: "toolResult", toolName: "exec", toolCallId: "exec-call", isError: false,
@@ -1932,7 +2074,7 @@ describe("Mattermost monitor streaming boundaries", () => {
         onAdoptionFinalizing: vi.fn(), onAbandoned: vi.fn(),
       };
       await f.run(async (params) => {
-        params.replyOptions?.onAgentRunStart?.("planless-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "planless-run", transcriptStart: null });
         await params.replyOptions?.onPartialReply?.({ text: "Working" });
         await vi.advanceTimersByTimeAsync(1200);
         const post = f.posts.get("post-1")!;
@@ -1985,6 +2127,213 @@ describe("Mattermost monitor streaming boundaries", () => {
       if (terminal === "status") expect(normalSend).toHaveBeenCalledOnce();
     },
   );
+  it.each(["rest", "companion"] as const)(
+    "finalizes a status notice matching its %s preview below the task card",
+    async (transport) => {
+      vi.useFakeTimers();
+      const f = fixture("progress", transport);
+      f.monitor.account.config.streaming!.progress!.toolProgress = true;
+      const status = "I’ll check the result once the command exits.";
+      const waitingText = `${status}\n\`codex/test-model\``;
+
+      await f.run(async (params) => {
+        await params.replyOptions?.onItemEvent?.({
+          itemId: "codex-preamble", kind: "preamble", phase: "end", progressText: status,
+        });
+        await params.replyOptions?.onItemEvent?.({
+          itemId: "command", kind: "tool", name: "exec", phase: "start", status: "running",
+        });
+        await vi.advanceTimersByTimeAsync(1200);
+        expect(f.posts.get("post-1")?.props?.openclaw_mattermost).toMatchObject({
+          kind: "turn_result",
+        });
+        await params.replyOptions?.onPlanUpdate?.({
+          source: "openclaw", steps: [{ step: "Check the command", status: "in_progress" }],
+        });
+        expect(f.posts.get("post-1")?.props?.openclaw_mattermost).toMatchObject({
+          kind: "task_progress",
+        });
+        expect(f.posts.get("post-2")?.message).toContain(status);
+        expect(f.posts.get("post-2")?.props?.openclaw_work_details).toBeDefined();
+        params.dispatcher.sendFinalReply({ text: waitingText, isStatusNotice: true });
+        await params.dispatcher.waitForIdle();
+        await params.replyOptions?.onPlanUpdate?.({
+          source: "openclaw", steps: [{ step: "Check the command", status: "completed" }],
+        });
+      });
+
+      expect(normalSend).not.toHaveBeenCalled();
+      expect(f.calls.filter(
+        (call) => call.path.startsWith("/posts") && ["POST", "DELETE"].includes(call.method),
+      ).map((call) => [call.method, call.path])).toEqual([
+        ["POST", "/posts?silent=true"],
+        ["POST", "/posts?silent=true"],
+      ]);
+      expect(f.posts.get("post-1")?.message).toContain("Task progress · Completed");
+      const waiting = f.posts.get("post-2");
+      expect(waiting).toMatchObject({
+        root_id: "thread-1", message: waitingText, props: { silent_notification: true },
+      });
+      expect(waiting?.props?.openclaw_work_details).toBeUndefined();
+      if (transport === "companion") {
+        const close = f.calls.findIndex((call) =>
+          call.path.endsWith("/close") && call.body.post_id === "post-2");
+        const edit = f.calls.findIndex((call) =>
+          call.path === "/posts/post-2/patch" && call.body.message === waitingText);
+        expect(close).toBeGreaterThanOrEqual(0);
+        expect(edit).toBeGreaterThan(close);
+      }
+    },
+  );
+  it.each(["rest", "companion"] as const)(
+    "keeps a yielded preamble out of final posts when commentary is off with %s previews",
+    async (transport) => {
+      vi.useFakeTimers();
+      const f = fixture("progress", transport);
+      const progress = f.monitor.account.config.streaming!.progress!;
+      progress.commentary = false;
+      progress.toolProgress = true;
+      const preamble = "I’ll check the result once the command exits.";
+      const answer = "The command completed successfully.";
+      normalSend.mockImplementationOnce(async (_to, text, options) => {
+        const post = await f.monitor.client.request<MattermostPost>("/posts", {
+          method: "POST",
+          body: JSON.stringify({
+            channel_id: "channel-1",
+            root_id: options.replyToId,
+            message: text,
+          }),
+        });
+        return { channel: "mattermost", channelId: "channel-1", messageId: post.id };
+      });
+
+      await f.run(async (params) => {
+        await params.replyOptions?.onItemEvent?.({
+          itemId: "codex-preamble", kind: "preamble", phase: "end", progressText: preamble,
+        });
+        await params.replyOptions?.onItemEvent?.({
+          itemId: "command", kind: "tool", name: "exec", phase: "start", status: "running",
+        });
+        await vi.advanceTimersByTimeAsync(1200);
+        expect(f.posts.get("post-1")?.props?.openclaw_work_details).toBeDefined();
+
+        if (params.replyOptions?.progressPreambleEnabled) {
+          params.dispatcher.sendFinalReply({ text: preamble, isStatusNotice: true });
+          await params.dispatcher.waitForIdle();
+        }
+      });
+
+      expect(f.posts.size).toBe(0);
+      await f.run((params) => f.final(params, answer));
+
+      expect([...f.posts.values()]).toEqual([
+        expect.objectContaining({ root_id: "thread-1", message: answer }),
+      ]);
+      expect(f.calls.filter((call) =>
+        (call.method === "POST" && call.path.split("?")[0] === "/posts") ||
+        (call.method === "DELETE" && call.path.startsWith("/posts/"))
+      ).map((call) => [call.method, call.path])).toEqual([
+        ["POST", "/posts?silent=true"],
+        ["DELETE", "/posts/post-1"],
+        ["POST", "/posts"],
+      ]);
+    },
+  );
+  it.each(["rest", "companion"] as const)(
+    "publishes completed commentary before the following work with %s progress previews",
+    async (transport) => {
+      vi.useFakeTimers();
+      const f = fixture("progress", transport);
+      const progress = f.monitor.account.config.streaming!.progress!;
+      progress.commentary = true;
+      progress.toolProgress = true;
+      const direction = "**Recommended settings**\n\n| Per database | Per process |\n| --- | --- |\n| 32 | 64 |";
+      const preamble = {
+        itemId: "direction",
+        kind: "preamble",
+        progressText: `[[reply_to_current]] ${direction}`,
+      };
+      const checkpoint = "The isolated run passed. I’ll build the candidate.";
+      const releaseCommentary = Promise.withResolvers<void>();
+      normalSend.mockImplementation(async (_to, text, options) => {
+        if (text === direction) await releaseCommentary.promise;
+        const post = await f.monitor.client.request<MattermostPost>("/posts", {
+          method: "POST",
+          body: JSON.stringify({
+            channel_id: "channel-1",
+            root_id: options.replyToId,
+            message: text,
+            props: options.props,
+          }),
+        });
+        const result = { channel: "mattermost" as const, channelId: "channel-1", messageId: post.id };
+        return {
+          ...result,
+          content: text,
+          receipt: createMessageReceiptFromOutboundResults({ kind: "text", results: [result] }),
+        };
+      });
+
+      await f.run(async (params) => {
+        expect(params.replyOptions?.progressPreambleEnabled).toBe(true);
+        await params.replyOptions?.onItemEvent?.({ ...preamble, phase: "update" });
+        await params.replyOptions?.onItemEvent?.({
+          ...preamble, phase: "end", hideFromChannelProgress: true,
+        });
+        await params.replyOptions?.onItemEvent?.({
+          ...preamble, itemId: "silent", phase: "end", progressText: "NO_REPLY",
+        });
+        expect(f.posts.size).toBe(0);
+        const completed = params.replyOptions?.onItemEvent?.({ ...preamble, phase: "end" });
+        const duplicate = params.replyOptions?.onItemEvent?.({ ...preamble, phase: "end" });
+        const followingTool = params.replyOptions?.onItemEvent?.({
+          itemId: "read-1", kind: "tool", name: "read", phase: "start", status: "running",
+        });
+        await vi.advanceTimersByTimeAsync(1200);
+        const postsBeforeCommentary = f.posts.size;
+        releaseCommentary.resolve();
+        await Promise.all([completed, duplicate, followingTool]);
+        expect(postsBeforeCommentary).toBe(0);
+        expect(f.posts.get("post-1")).toMatchObject({
+          root_id: "thread-1", message: direction,
+        });
+        await vi.advanceTimersByTimeAsync(1200);
+        expect(f.posts.get("post-2")?.props?.openclaw_work_details).toBeDefined();
+        await params.replyOptions?.onItemEvent?.({
+          ...preamble, itemId: "checkpoint", phase: "end", progressText: checkpoint,
+        });
+        expect(f.posts.get("post-3")?.message).toBe(checkpoint);
+        await f.final(params, "Verification complete.");
+      });
+
+      expect(f.calls.filter((call) => call.method === "POST" && call.path.startsWith("/posts"))
+        .map((call) => call.path)).toEqual(["/posts", "/posts?silent=true", "/posts", "/posts"]);
+      expect([...f.posts.values()].map((post) => [post.id, post.message])).toEqual([
+        ["post-1", direction],
+        ["post-3", checkpoint],
+        ["post-4", "Verification complete."],
+      ]);
+      expect(f.posts.get("post-1")?.props?.openclaw_work_details).toBeUndefined();
+    },
+  );
+
+  it("keeps preambles in transient progress when source replies require the message tool", async () => {
+    vi.useFakeTimers();
+    const f = fixture("progress");
+    f.monitor.cfg.messages!.visibleReplies = "message_tool";
+    const progress = f.monitor.account.config.streaming!.progress!;
+    progress.commentary = true;
+    progress.toolProgress = true;
+    await f.run(async (params) => {
+      await params.replyOptions?.onItemEvent?.({
+        itemId: "direction", kind: "preamble", phase: "end", progressText: "I will check.",
+      });
+      expect(f.posts.get("post-1")?.props?.openclaw_work_details).toBeDefined();
+    });
+    expect(normalSend).not.toHaveBeenCalled();
+    expect(f.posts.size).toBe(0);
+  });
+
   it.each(["rest", "companion"] as const)(
     "removes transient tool progress while retaining prose with %s block previews",
     async (transport) => {

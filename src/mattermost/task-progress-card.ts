@@ -19,6 +19,35 @@ const MAX_WORK_PROGRESS_CHARS = 240;
 const RUN_TIMEOUT_NOTE = "Task failed: the run timed out.";
 const SUBTASK_FAILURE_NOTE = "Task failed: a subagent run failed.";
 const RESTART_CANCELLATION_NOTE = "Task cancelled: Gateway restart.";
+const PROVIDER_ERROR_NOTES = new Map<unknown, string>([
+  ["PROVIDER_POST_DISPATCH_AMBIGUITY", "the AI request was sent, but its outcome is unknown. Check for completed work before retrying."],
+  ["api_key_expired", "the AI service API key has expired."],
+  ["item_conflict", "the AI service could not recover saved conversation state."],
+]);
+const PROVIDER_RUNTIME_FAILURE_NOTES = new Map<unknown, string>([
+  ["auth_refresh", "OpenClaw could not refresh the AI service credentials."],
+  ["auth_scope", "the AI service credentials lack the required permissions."],
+  ["dns", "OpenClaw could not resolve the AI service address."],
+  ["proxy", "OpenClaw could not reach the AI service through its proxy."],
+  ["schema", "the AI service rejected the request format."],
+  ["upstream_html", "an upstream gateway returned an unexpected web page."],
+]);
+const PROVIDER_FAILOVER_NOTES = new Map<unknown, string>([
+  ["auth", "the AI service rejected authentication."],
+  ["auth_permanent", "the AI service rejected authentication."],
+  ["billing", "the AI service reported a billing problem."],
+  ["context_overflow", "the conversation exceeded the model's context limit."],
+  ["empty_response", "the AI service returned an empty response."],
+  ["format", "the AI service rejected the request format."],
+  ["model_not_found", "the AI service could not find the selected model."],
+  ["overloaded", "the AI service is overloaded."],
+  ["rate_limit", "the AI service rate-limited the request."],
+  ["route_unavailable", "the provider could not serve the selected model."],
+  ["server_error", "the AI service returned a server error."],
+  ["session_expired", "the AI service session expired."],
+  ["timeout", "the AI service request timed out."],
+  ["tls_certificate", "OpenClaw could not verify the AI service's TLS certificate."],
+]);
 
 export type MattermostTaskProgressPlan = {
   phase?: string;
@@ -130,6 +159,17 @@ function cancellationNote(stopReason: unknown): string {
   if (stopReason === "restart") return RESTART_CANCELLATION_NOTE;
   if (stopReason === "superseded") return "Task cancelled: replaced by a newer session writer.";
   return "Task cancelled; reason unavailable.";
+}
+
+function providerFailureNote(observation: unknown): string | undefined {
+  if (!observation || typeof observation !== "object" || Array.isArray(observation)) {
+    return undefined;
+  }
+  const facts = observation as Record<string, unknown>;
+  const note = PROVIDER_ERROR_NOTES.get(facts.providerErrorCode) ??
+    PROVIDER_RUNTIME_FAILURE_NOTES.get(facts.providerRuntimeFailureKind) ??
+    PROVIDER_FAILOVER_NOTES.get(facts.failoverReason);
+  return note ? `Task failed: ${note}` : undefined;
 }
 
 function renderExplanation(snapshot: Pick<MattermostTaskProgressSnapshot, "explanation" | "terminalNote">) {
@@ -672,6 +712,18 @@ export function createMattermostTaskProgressCard(params: {
       if (!execContinuationPending) lifecycleTerminal = "yielded";
       parentTerminalStatus = undefined;
     },
+    finishTracking: async (isCurrent: () => boolean): Promise<void> => {
+      if (!isCurrent() || !taskPostId || latestSnapshot?.status !== "in_progress" ||
+          latestSnapshot.revision === 0 || hasActiveWorkSessions()) return;
+      latestSnapshot = {
+        ...latestSnapshot,
+        revision: ++nextRevision,
+        status: "incomplete",
+        terminalNote: "Progress tracking ended when a new turn started in this thread.",
+      };
+      settle();
+      await schedulePublish(isCurrent);
+    },
     canContinue: () => Boolean(taskPostId && latestSnapshot && latestSnapshot.revision > 0 &&
       parentTerminalStatus !== "failed" && parentTerminalStatus !== "cancelled" &&
       latestSnapshot.status !== "failed" && latestSnapshot.status !== "cancelled" &&
@@ -756,7 +808,8 @@ export function createMattermostTaskProgressCard(params: {
           if (lifecycleTerminal !== "failed" && lifecycleTerminal !== "cancelled") {
             lifecycleTerminal = terminal;
             lifecycleTerminalNote = terminal === "cancelled" ? cancellationNote(event.data.stopReason)
-              : isLifecycleTimeout(event.data) ? RUN_TIMEOUT_NOTE : undefined;
+              : isLifecycleTimeout(event.data) ? RUN_TIMEOUT_NOTE
+                : terminal === "failed" ? providerFailureNote(event.data.errorObservation) : undefined;
           }
         }
       }
@@ -963,11 +1016,11 @@ export function createMattermostTaskProgressCard(params: {
           : lifecycleTerminal === "cancelled" ? lifecycleTerminalNote : cancellationNote(undefined);
       } else if (status === "failed") {
         terminalNote = parentTerminalStatus !== "failed" ? SUBTASK_FAILURE_NOTE
-          : lifecycleTerminalNote === RUN_TIMEOUT_NOTE ? RUN_TIMEOUT_NOTE
-            : result.dispatchFailure ? "Task failed while OpenClaw was processing the turn."
-              : result.outcome === "failed" || lifecycleTerminal === "failed"
-                ? "Task failed during the agent run. Further details are unavailable."
-                : "Task failed: Mattermost could not publish a reply.";
+          : lifecycleTerminalNote ?? (result.dispatchFailure
+            ? "Task failed while OpenClaw was processing the turn."
+            : result.outcome === "failed" || lifecycleTerminal === "failed"
+              ? "Task failed during the agent run. Further details are unavailable."
+              : "Task failed: Mattermost could not publish a reply.");
       }
       latestSnapshot = {
         ...latestSnapshot,

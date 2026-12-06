@@ -1,5 +1,6 @@
 // Mattermost plugin module owns native model-picker interactions.
 import { randomUUID } from "node:crypto";
+import { DEFAULT_PROVIDER } from "openclaw/plugin-sdk/agent-runtime";
 import type { ModelsProviderData } from "openclaw/plugin-sdk/command-auth-native";
 import { applySessionModelSelection } from "openclaw/plugin-sdk/model-session-runtime";
 import { getModelsRuntimeChoices } from "openclaw/plugin-sdk/models-provider-runtime";
@@ -81,11 +82,14 @@ export function createMattermostModelPickerInteractionHandler(
       data: params.data,
       readConsistency: "latest",
     });
-    const separator = currentModelRef.indexOf("/");
-    const currentProvider =
-      separator > 0 ? currentModelRef.slice(0, separator) : params.data.resolvedDefault.provider;
-    const currentModelId =
-      separator > 0 ? currentModelRef.slice(separator + 1) : params.data.resolvedDefault.model;
+    const { resolvedDefault } = params.data;
+    const separator = currentModelRef?.indexOf("/") ?? -1;
+    const currentProvider = currentModelRef && separator > 0
+      ? currentModelRef.slice(0, separator)
+      : resolvedDefault?.provider;
+    const currentModelId = currentModelRef && separator > 0
+      ? currentModelRef.slice(separator + 1)
+      : resolvedDefault?.model;
     const modelCatalog = [...params.data.byProvider.entries()].flatMap(([provider, models]) =>
       [...models].map((model) => ({
         provider,
@@ -102,8 +106,8 @@ export function createMattermostModelPickerInteractionHandler(
       sessionEntry,
       sessionStore: { [thread.sessionKey]: sessionEntry },
       allowCreate: sessionEntryMissing,
-      defaultProvider: params.data.resolvedDefault.provider,
-      defaultModel: params.data.resolvedDefault.model,
+      defaultProvider: resolvedDefault?.provider ?? DEFAULT_PROVIDER,
+      defaultModel: resolvedDefault?.model,
       currentProvider,
       currentModel: currentModelId,
       modelCatalog,
@@ -111,9 +115,8 @@ export function createMattermostModelPickerInteractionHandler(
       request: {
         provider: params.provider,
         model: params.model,
-        isDefault:
-          targetModelRef ===
-          `${params.data.resolvedDefault.provider}/${params.data.resolvedDefault.model}`,
+        isDefault: resolvedDefault !== undefined && resolvedDefault.provider === params.provider &&
+          resolvedDefault.model === params.model,
         runtime: params.selectedRuntime
           ? { kind: "set", runtime: params.selectedRuntime }
           : { kind: "unchanged" },

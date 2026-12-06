@@ -10,6 +10,7 @@ import {
   fetchMattermostChannelPosts,
   updateMattermostPostMessageWithReadback,
   type MattermostClient,
+  type MattermostPost,
 } from "./client.js";
 import { resolveMattermostTextLimit } from "./text-limits.js";
 import { createMattermostCompanionStream } from "./companion-stream.js";
@@ -48,6 +49,7 @@ type MattermostDraftStream = {
   clear: () => Promise<void>;
   deleteCurrentMessage: () => Promise<void>;
   discardPending: () => Promise<void>;
+  finalizeProgressStatus: (text: string) => Promise<MattermostPost | undefined>;
   seal: () => Promise<void>;
   stop: () => Promise<void>;
   forceNewMessage: () => Promise<void>;
@@ -514,6 +516,23 @@ export function createMattermostDraftStream(params: {
     assertNoAcceptedDeliveryFailure();
     await finishCompanion(currentGeneration, false);
   };
+  const finalizeProgressStatus = async (text: string): Promise<MattermostPost | undefined> => {
+    if (currentGeneration.latestAssistantText !== undefined || !params.silentProgress) return;
+    await discardPending();
+    const target = currentGeneration;
+    if (!target.postId || !target.silent || target.latestAssistantText !== undefined) return;
+    try {
+      const post = await updateMattermostPostMessageWithReadback(
+        params.client, target.postId, text, "final",
+      );
+      target.postId = undefined;
+      target.silent = undefined;
+      return post;
+    } catch (error) {
+      params.warn?.(`mattermost progress status edit failed: ${String(error)}`);
+      return undefined;
+    }
+  };
   const clear = async () => {
     assertNoAcceptedDeliveryFailure();
     await clearWithStop(discardPending);
@@ -639,6 +658,7 @@ export function createMattermostDraftStream(params: {
     clear,
     deleteCurrentMessage,
     discardPending,
+    finalizeProgressStatus,
     seal,
     stop,
     forceNewMessage,

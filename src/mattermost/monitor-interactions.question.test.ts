@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
+import { resolveStableChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 
 const mocks = vi.hoisted(() => ({
   authorize: vi.fn(),
@@ -38,6 +40,7 @@ vi.mock("./runtime-api.js", async (importOriginal) => ({
 import { registerMattermostInteractions } from "./monitor-interactions.js";
 import { buildButtonProps, createMattermostInteractionProcessor, type MattermostValidatedInteraction } from "./interactions.js";
 import { setMattermostRuntime } from "../runtime.js";
+import { buildMattermostButtonInteractionMessageSid } from "./monitor-context.js";
 import { buildMattermostQuestionFormButton, MATTERMOST_QUESTION_FORM_CALLBACK } from "./question-dialog.js";
 import { observeMattermostServerVersion } from "./text-limits.js";
 
@@ -348,6 +351,71 @@ describe("Mattermost question interactions", () => {
     expect(dispatch.mock.calls[0][0].ctxPayload.CommandBody).toMatch(kind === "menu" ? /^\[Menu selection:/ : /^\[Button callback:/);
     expect(dispatch.mock.calls[0][0].ctxPayload.CommandBody).toContain('"/skill code-review"');
     expect(mocks.resolveOption).not.toHaveBeenCalled();
+  });
+
+  it("dispatches a durable button under its current turn-bound ingress decision", async () => {
+    const actual = await vi.importActual<typeof import("./interactions.js")>("./interactions.js");
+    const auth = await vi.importActual<typeof import("./monitor-auth.js")>("./monitor-auth.js");
+    mocks.authorize.mockImplementationOnce(auth.authorizeMattermostCommandInvocation);
+    const channelCfg = { channels: { mattermost: { groupPolicy: "open" } } };
+    const resolveStable = vi.fn(resolveStableChannelMessageIngress);
+    const buildContext = vi.fn(buildChannelInboundEventContext);
+    const dispatch = vi.fn(async () => {});
+    const enqueueSystemEvent = vi.fn();
+    const request = vi.fn(async () => ({}));
+    setMattermostRuntime({ system: { enqueueSystemEvent } } as never);
+    captureOptions(undefined, {
+      cfg: channelCfg,
+      account: { accountId: "main", config: { groupPolicy: "open", replyToMode: "all" } },
+      client: { request },
+      core: {
+        config: { current: () => channelCfg },
+        channel: {
+          commands: { shouldHandleTextCommands: () => true },
+          routing: { resolveAgentRoute: () => ({
+            agentId: "main", accountId: "main", sessionKey: "agent:main:mattermost:chan-1",
+          }) },
+          text: { resolveTextChunkLimit: () => 4000, resolveMarkdownTableMode: () => "off" },
+          inbound: { dispatch, buildContext, ingress: { resolveStable } },
+        },
+      },
+    });
+    const interaction = {
+      payload: { channel_id: "chan-1", post_id: "post-1", user_id: "user-1" },
+      userName: "ada",
+      actionId: "review",
+      actionName: "Review",
+      originalMessage: "Proceed?",
+      context: {},
+      post: { id: "post-1", channel_id: "chan-1", root_id: "root-1" },
+    } satisfies MattermostValidatedInteraction;
+    await actual.createMattermostInteractionProcessor(mocks.createProcessor.mock.calls[0][0])(interaction);
+
+    const messageId = buildMattermostButtonInteractionMessageSid({ postId: "post-1", actionId: "review" });
+    expect(mocks.authorize).toHaveBeenCalledOnce();
+    expect(resolveStable).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      subject: expect.objectContaining({ stableId: "user-1" }),
+      conversation: expect.objectContaining({ id: "chan-1", threadId: "root-1" }),
+      contextBinding: {
+        agentId: "main",
+        sessionKey: "agent:main:mattermost:chan-1:thread:root-1",
+        messageId,
+        nativeChannelId: "chan-1",
+        inboundEventKind: "user_request",
+      },
+    }));
+    expect(buildContext).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      messageId,
+      channelIngress: await resolveStable.mock.results[0]?.value,
+    }));
+    expect(enqueueSystemEvent).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.objectContaining({
+      sessionKey: "agent:main:mattermost:chan-1:thread:root-1",
+    }));
+    expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      ctxPayload: expect.objectContaining({
+        MessageSid: messageId, MessageThreadId: "root-1", CommandAuthorized: false,
+      }),
+    }));
   });
 
   it("rejects an agent callback after the account is disabled", async () => {

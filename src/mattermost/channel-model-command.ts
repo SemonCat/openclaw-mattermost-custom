@@ -1,5 +1,6 @@
 // Mattermost plugin command for channel-scoped default model selection.
 import {
+  DEFAULT_PROVIDER,
   buildModelAliasIndex,
   resolveModelRefFromString,
 } from "openclaw/plugin-sdk/agent-runtime";
@@ -310,14 +311,20 @@ export function createMattermostChannelModelCommand(
         return { text: "Unable to resolve the active agent for this Mattermost session." };
       }
       const data = await dependencies.buildModelsProviderData(cfg, agentId);
-      const agentDefault = `${data.resolvedDefault.provider}/${data.resolvedDefault.model}`;
+      const { resolvedDefault } = data;
+      const agentDefault = resolvedDefault
+        ? `${resolvedDefault.provider}/${resolvedDefault.model}`
+        : undefined;
       const currentOverride = currentMattermostChannelModelOverride(cfg, channelId);
       const args = ctx.args?.trim() ?? "";
 
       if (!args || args.toLowerCase() === "status") {
+        const currentModel = currentOverride ?? agentDefault;
         return {
           text: [
-            `Channel default model: \`${currentOverride ?? agentDefault}\` (${currentOverride ? "channel override" : "agent default"}).`,
+            currentModel
+              ? `Channel default model: \`${currentModel}\` (${currentOverride ? "channel override" : "agent default"}).`
+              : "No default model is configured for this channel or agent.",
             SESSION_OVERRIDE_NOTE,
           ].join("\n"),
         };
@@ -333,7 +340,7 @@ export function createMattermostChannelModelCommand(
             raw: args,
             cfg,
             agentId,
-            defaultProvider: data.resolvedDefault.provider,
+            defaultProvider: resolvedDefault?.provider ?? DEFAULT_PROVIDER,
           });
       if (!resetToDefault && !parsed) {
         return { text: `Expected a model alias or full \`provider/model\` reference.\n${commandUsage()}` };
@@ -361,6 +368,9 @@ export function createMattermostChannelModelCommand(
       }
 
       const selectedModel = parsed?.ref ?? agentDefault;
+      if (!selectedModel) {
+        return { text: "Configure an agent default model before resetting the channel override." };
+      }
       let resolvedAccount: ReturnType<ChannelModelCommandDependencies["resolveMattermostAccount"]>;
       try {
         resolvedAccount = dependencies.resolveMattermostAccount({ cfg, accountId: ctx.accountId });

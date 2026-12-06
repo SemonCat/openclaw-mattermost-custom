@@ -12,6 +12,7 @@ import {
   createMessageReceiptFromOutboundResults,
   createChannelProgressDraftCompositor,
   createLivePreviewLifecycle,
+  isCompleteAgentPreamble,
   listMessageReceiptPlatformIds,
   resolveChannelMessageSourceReplyDeliveryMode,
 } from "openclaw/plugin-sdk/channel-outbound";
@@ -23,8 +24,9 @@ import {
   isReplyPayloadTerminalContent,
   stripReplyPayloadResponsePrefix,
 } from "openclaw/plugin-sdk/reply-payload";
-import { isReplySessionInitConflictError } from "openclaw/plugin-sdk/reply-session-init-runtime";
+import { isReplySessionInitConflictError, isSilentReplyText } from "openclaw/plugin-sdk/reply-runtime";
 import { resolveInboundLastRouteSessionKey } from "openclaw/plugin-sdk/routing";
+import { stripInlineDirectiveTagsForDelivery } from "openclaw/plugin-sdk/text-chunking";
 import {
   MattermostApiError,
   fetchMattermostPost,
@@ -124,6 +126,7 @@ function createDisabledMattermostDraftStream(): ReturnType<typeof createMattermo
     clear: noopAsync,
     deleteCurrentMessage: noopAsync,
     discardPending: noopAsync,
+    finalizeProgressStatus: async () => undefined,
     seal: noopAsync,
     stop: noopAsync,
     forceNewMessage: noopAsync,
@@ -221,8 +224,9 @@ export async function dispatchMattermostInboundTurn(
     unsubscribeAgentEvents?.();
     unsubscribeAgentEvents = undefined;
   };
-  monitor.taskCardContinuation?.retireSession(thread.sessionKey);
+  const finishPreviousTracking = monitor.taskCardContinuation?.retireSession(thread.sessionKey);
   let initialRunId: string | undefined;
+  let initialRunSessionId: string | undefined;
   let continuationRegistered = false;
   let continuationSessionId: string | undefined;
   let progressDraftAdopted = false;
@@ -244,13 +248,13 @@ export async function dispatchMattermostInboundTurn(
   const registerContinuation = () => {
     if (continuationRegistered || !initialRunId || !monitor.taskCardContinuation) return;
     try {
-      const entry = core.agent.session.getSessionEntry({
+      const sessionId = initialRunSessionId ?? core.agent.session.getSessionEntry({
         agentId: route.agentId, sessionKey: thread.sessionKey,
-      });
-      if (!entry?.sessionId) return;
-      continuationSessionId = entry.sessionId;
+      })?.sessionId;
+      if (!sessionId) return;
+      continuationSessionId = sessionId;
       continuationOwner = monitor.taskCardContinuation.register({
-        agentId: route.agentId, sessionId: entry.sessionId,
+        agentId: route.agentId, sessionId,
         sessionKey: thread.sessionKey, initialRunId, card: taskProgressCard,
         ...(restartTask ? { initialMattermostSource: { postId: post.id, senderId } } : {}),
       });
@@ -316,6 +320,12 @@ export async function dispatchMattermostInboundTurn(
     },
     deleteCurrent: () => draftStream.deleteCurrentMessage(),
   });
+  const publishCommentary =
+    progressDraft.commentaryProgressEnabled &&
+    resolveChannelMessageSourceReplyDeliveryMode({ cfg, ctx: ctxPayload }) === "automatic";
+  const commentaryItems = new Set<string>();
+  let pendingCommentaryDelivery: Promise<boolean> | undefined;
+  let commentaryClosed = false;
   const pendingChildren = new Map<string, MattermostVisibleWorkSession & {
     parentSessionId: string;
     events: MattermostTaskProgressAgentEvent[];
@@ -615,6 +625,10 @@ export async function dispatchMattermostInboundTurn(
     observeMessageSent: true,
     deliver: async (payloadEntry: ReplyPayload, info) => {
       hasStartedWork = true;
+      if (info.kind === "final" && publishCommentary) {
+        commentaryClosed = true;
+        if (pendingCommentaryDelivery) await pendingCommentaryDelivery;
+      }
       // A plan callback may still be publishing because OpenClaw orders callback starts,
       // not their completion. Join any task-card write already queued for this delivery.
       const taskCardBarrier = taskProgressCard.settleBeforeResultPost();
@@ -763,9 +777,37 @@ export async function dispatchMattermostInboundTurn(
         recordThreadParticipation: markThreadParticipation,
         findPostAfterPreview: draftStream.findPostAfter,
         mustSendFinalAsNewPost: () => draftStream.isSilent?.() === true,
-        preservePreview: async () => {
+        preservePreview: async (payload) => {
+          const headline = progressDraft.getSnapshot().statusHeadline;
+          const source = payload.text && stripReplyPayloadResponsePrefix(payload, payload.text).trim();
+          if (
+            account.streamingMode === "progress" && headline &&
+            (source === headline || source?.startsWith(`${headline}\n`)) &&
+            !info.adoptProgressDraft && !payload.isError && !payload.isCommentary &&
+            !payload.mediaUrl && !payload.mediaUrls?.length && !getReplyPayloadTtsSupplement(payload) &&
+            !payload.presentation && !payload.interactive && !payload.channelData &&
+            canFinalizeMattermostPreviewInPlace({
+              kind, previewRootId: effectiveReplyToId, threadRootId: effectiveReplyToId,
+              replyToId: payload.replyToId,
+            })
+          ) {
+            const text = resolvePreviewFinalText(payload.text)?.editText;
+            const post = text ? await draftStream.finalizeProgressStatus(text) : undefined;
+            if (post) {
+              const receipt = createMessageReceiptFromOutboundResults({
+                results: [{ channel: "mattermost", channelId, messageId: post.id }],
+                kind: "preview",
+                ...(effectiveReplyToId ? { replyToId: effectiveReplyToId } : {}),
+              });
+              return {
+                outcome: "text", visibleReplySent: true, messageIds: [post.id], receipt,
+                content: post.message ?? text,
+              };
+            }
+          }
           await draftStream.forceNewMessage();
           await draftStream.stop();
+          return undefined;
         },
         deliverPayload: async (payloadToDeliver) => {
           const finalTextResolution =
@@ -865,6 +907,8 @@ export async function dispatchMattermostInboundTurn(
       return;
     }
     presentationCleanupStarted = true;
+    commentaryClosed = true;
+    if (pendingCommentaryDelivery) await pendingCommentaryDelivery;
     unsubscribePendingChildren();
     try {
       await draftStream.stop();
@@ -1029,8 +1073,12 @@ export async function dispatchMattermostInboundTurn(
               delivery,
               replyOptions: {
                 skillFilter: replyOptions.skillFilter,
-                progressPreambleEnabled: draftToolProgressEnabled,
+                progressPreambleEnabled: draftToolProgressEnabled && publishCommentary,
                 commentaryProgressEnabled: progressDraft.commentaryProgressEnabled,
+                ...(publishCommentary ? {
+                  commentaryPayloadsEnabled: true,
+                  shouldDeliverCommentaryPayloads: () => false,
+                } : {}),
                 ...(deferredTurnAdoptionLifecycle
                   ? { turnAdoptionLifecycle: deferredTurnAdoptionLifecycle }
                   : {}),
@@ -1055,11 +1103,16 @@ export async function dispatchMattermostInboundTurn(
                 queuedDeliveryCorrelations: reactions.statusReactionsEnabled
                   ? [queuedReactionCorrelation]
                   : undefined,
-                onAgentRunStart: (runId) => {
+                onPreparedAgentRunStart: ({ runId, transcriptStart }) => {
                   hasStartedWork = true;
                   reactions.noteRunStart(runId);
+                  if (!initialRunId && !restartTask) finishPreviousTracking?.();
                   if (!initialRunId && restartTask) {
                     taskProgressCard.adoptRestartTask(restartTask);
+                  }
+                  if (!initialRunId && transcriptStart && transcriptStart.agentId === route.agentId &&
+                      transcriptStart.sessionKey === thread.sessionKey) {
+                    initialRunSessionId = transcriptStart.sessionId;
                   }
                   initialRunId ??= runId;
                   taskProgressCard.noteRunStart(runId);
@@ -1153,6 +1206,7 @@ export async function dispatchMattermostInboundTurn(
                     reactions.setThinking();
                   }
                   if (account.streamingMode === "progress") {
+                    if (pendingCommentaryDelivery) await pendingCommentaryDelivery;
                     return await progressDraft.pushReasoningProgress(
                       payloadResult.text || "Thinking…",
                       {
@@ -1177,6 +1231,7 @@ export async function dispatchMattermostInboundTurn(
                   if (!draftToolProgressEnabled) {
                     return false;
                   }
+                  if (pendingCommentaryDelivery) await pendingCommentaryDelivery;
                   const boundarySettled = enterBlockPreviewActivity("tool");
                   const progressSettled = progressDraft.pushToolEvent(payloadValue);
                   previewBoundaryController.noteUpdate();
@@ -1184,6 +1239,45 @@ export async function dispatchMattermostInboundTurn(
                   return visible;
                 },
                 onItemEvent: async (payloadLocal) => {
+                  if (publishCommentary && payloadLocal.kind === "preamble") {
+                    const itemId = payloadLocal.itemId?.trim();
+                    if (
+                      commentaryClosed || !isCompleteAgentPreamble(payloadLocal) || !itemId ||
+                      !payloadLocal.progressText ||
+                      payloadLocal.hideFromChannelProgress || payloadLocal.suppressChannelProgress ||
+                      payloadLocal.suppressDurableProgress || commentaryItems.has(itemId)
+                    ) {
+                      return false;
+                    }
+                    const text = stripInlineDirectiveTagsForDelivery(payloadLocal.progressText).text.trim();
+                    if (!text || isSilentReplyText(text)) return false;
+                    commentaryItems.add(itemId);
+                    const previousDelivery = pendingCommentaryDelivery;
+                    const currentDelivery = (async () => {
+                      if (previousDelivery) await previousDelivery;
+                      if (
+                        monitor.abortSignal?.aborted || turnAdoptionLifecycle?.abortSignal.aborted ||
+                        core.config.current() !== cfg
+                      ) {
+                        return false;
+                      }
+                      const result = await delivery.deliver({ text }, { kind: "block" });
+                      return result?.visibleReplySent === true;
+                    })().catch((error: unknown) => {
+                      if (isChannelPartialDeliveryError(error) && error.deliveryResult.visibleReplySent) {
+                        anyReplyDelivered = true;
+                        return true;
+                      }
+                      monitor.logVerboseMessage(`mattermost commentary delivery failed: ${String(error)}`);
+                      return false;
+                    }).finally(() => {
+                      if (pendingCommentaryDelivery === currentDelivery) {
+                        pendingCommentaryDelivery = undefined;
+                      }
+                    });
+                    pendingCommentaryDelivery = currentDelivery;
+                    return currentDelivery;
+                  }
                   if (payloadLocal.kind === "tool" && payloadLocal.phase === "end") {
                     if (payloadLocal.name === "progress_card") {
                       taskProgressCard.noteToolEnd(payloadLocal.toolCallId);
@@ -1197,6 +1291,7 @@ export async function dispatchMattermostInboundTurn(
                   if (payloadLocal.hideFromChannelProgress || payloadLocal.suppressChannelProgress) {
                     return progressDraft.pushItemEvent(payloadLocal);
                   }
+                  if (pendingCommentaryDelivery) await pendingCommentaryDelivery;
                   const boundarySettled = enterBlockPreviewActivity("tool");
                   const progressSettled = progressDraft.pushItemEvent(payloadLocal);
                   previewBoundaryController.noteUpdate();
@@ -1217,6 +1312,8 @@ export async function dispatchMattermostInboundTurn(
                 onQueuedFollowupAdmitted: () => {
                   lastPartialText = "";
                   lastAssistantSourceText = "";
+                  commentaryClosed = false;
+                  commentaryItems.clear();
                   if (!sourceQueuedLifecycleSupported) {
                     admitQueuedReactions();
                   }

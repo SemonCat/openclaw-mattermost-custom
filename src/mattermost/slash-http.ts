@@ -995,7 +995,6 @@ async function handleSlashCommandAsync(params: {
   const invocationTimestamp = Date.now();
   const inbound = core.channel.inbound;
   const gatewayIngress =
-    commandAuthorized &&
     triggerId?.trim() &&
     typeof inbound?.buildContext === "function" &&
     typeof inbound.ingress?.resolveStable === "function"
@@ -1140,7 +1139,7 @@ async function handleSlashCommandAsync(params: {
       ReplyToId: attemptThread.effectiveReplyToId,
       MessageThreadId: attemptThread.effectiveReplyToId,
     };
-    const attemptCtxPayload = access?.commandAccess.authorized
+    const attemptCtxPayload = access
       ? inbound.buildContext({
           channel: "mattermost",
           accountId: attemptRoute.accountId,

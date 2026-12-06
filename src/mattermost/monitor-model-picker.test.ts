@@ -433,6 +433,24 @@ describe("Mattermost model-picker interaction dispatch", () => {
     );
   });
 
+  it("applies an explicit model when the agent has no default or current model", async () => {
+    mocks.parseContext.mockReturnValue({
+      action: "apply", ownerUserId: "user-1", provider: "openai", model: "gpt-5.4",
+      page: 1,
+    });
+    mocks.buildModelsProviderData.mockResolvedValue({ ...modelsData, resolvedDefault: undefined });
+    mocks.currentModel.mockResolvedValue(undefined);
+    const { click, monitor } = interactionFixture();
+    await click();
+    expect(monitor.runtime.error).not.toHaveBeenCalled();
+    expect(mocks.applySessionModelSelection).toHaveBeenCalledWith(expect.objectContaining({
+      defaultModel: undefined,
+      currentModel: undefined,
+      currentProvider: undefined,
+      request: expect.objectContaining({ provider: "openai", model: "gpt-5.4", isDefault: false }),
+    }));
+  });
+
   it.each(["stale-runtime", "missing-runtime", "empty-runtimes", "expired-catalog"] as const)(
     "refuses %s without mutating the session",
     async (kind) => {

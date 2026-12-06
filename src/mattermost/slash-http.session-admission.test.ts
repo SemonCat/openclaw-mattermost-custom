@@ -384,6 +384,22 @@ describe("slash-http session-admission race retry and fallback", () => {
     expect(mockState.sendMessageMattermost).not.toHaveBeenCalled();
   });
 
+  it("uses the bound ingress context without granting command authority", async () => {
+    mockState.hostIngress = true;
+    mockState.authDecision.commandAuthorized = false;
+    mockState.resolveIngress.mockImplementationOnce(async (input) => {
+      const admission = await resolveStableChannelMessageIngress(input);
+      return { ...admission, commandAccess: { ...admission.commandAccess, authorized: false } };
+    });
+    await runHandler({ trigger_id: "native-trigger" });
+    expect(mockState.resolveIngress).toHaveBeenCalledOnce();
+    expect(mockState.buildContext).toHaveBeenCalledOnce();
+    expect(mockState.dispatchCalls[0]?.ctxPayload).toMatchObject({
+      MessageSid: "native-trigger",
+      CommandAuthorized: false,
+    });
+  });
+
   it("does not ask the host to admit an invalid callback or a synthetic trigger", async () => {
     mockState.hostIngress = true;
     const invalid = await runHandler({ token: "wrong-token", trigger_id: "native-trigger" });

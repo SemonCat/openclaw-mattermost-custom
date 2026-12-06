@@ -1168,7 +1168,7 @@ describe("mattermost inbound user posts", () => {
     mockState.dispatchInboundMessage.mockImplementation(async ({ replyOptions, ctx }) => {
       expect(replyOptions.onModelSelected).toBe(mockState.onModelSelected);
       if (order === "before") replyOptions.onModelSelected(selected);
-      replyOptions.onAgentRunStart("selected-run");
+      replyOptions.onPreparedAgentRunStart({ runId: "selected-run", transcriptStart: null });
       if (order === "after") replyOptions.onModelSelected(selected);
       expect(mockState.agentEventListeners.length).toBeGreaterThan(0);
       for (const listener of mockState.agentEventListeners) {
@@ -1798,7 +1798,7 @@ describe("mattermost inbound user posts", () => {
     };
     mockState.runtimeCore = createRuntimeCore(progressConfig);
     mockState.dispatchInboundMessage.mockImplementation(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("run-plan-1");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "run-plan-1", transcriptStart: null });
       await params.replyOptions?.onPlanUpdate?.({
         title: "Implement durable cards",
         steps: [{ step: "Inspect", status: "in_progress" }],
@@ -1914,7 +1914,7 @@ describe("mattermost inbound user posts", () => {
       status: "running",
     });
     mockState.dispatchInboundMessage.mockImplementation(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("parent-run-1");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "parent-run-1", transcriptStart: null });
       await params.replyOptions?.onPlanUpdate?.({
         title: "Parallel investigation",
         steps: [{ step: "Delegate focused check", status: "completed" }],
@@ -2035,7 +2035,7 @@ describe("mattermost inbound user posts", () => {
       };
       mockState.dispatchInboundMessage.mockImplementation(async (params) => {
         expect(params.ctx.SessionKey).toBe(parentSessionKey);
-        params.replyOptions?.onAgentRunStart?.("parent-initial-run");
+        params.replyOptions?.onPreparedAgentRunStart?.({ runId: "parent-initial-run", transcriptStart: null });
         await params.replyOptions?.onPlanUpdate?.({
           source: "openclaw", steps: planSteps.map((step) => ({ step, status: "pending" })),
         });
@@ -2191,7 +2191,7 @@ describe("mattermost inbound user posts", () => {
     mockState.dispatchInboundMessage.mockImplementation(async (params) => {
       if (params.ctx.MessageSid !== "original-input") return { counts: {}, deferredToActiveRun: "steer" };
       originalDelivery = mockState.deliveryPlanObserver.mock.calls.at(-1)?.[0];
-      params.replyOptions?.onAgentRunStart?.("initial-run");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "initial-run", transcriptStart: null });
       await params.replyOptions?.onPlanUpdate?.({ source: "openclaw", explanation: "Investigating the task" });
       params.replyOptions?.onVisibleWorkSessions?.([{ sessionKey: "child-1", label: "Evidence" }]);
       await params.replyOptions?.onItemEvent?.(projectAgentToolActivity({ toolCallId: "first-read", name: "read", phase: "start" }));
@@ -2344,7 +2344,7 @@ describe("mattermost inbound user posts", () => {
       },
     ]);
     mockState.dispatchInboundMessage.mockImplementation(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("parent-run-hidden-child");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "parent-run-hidden-child", transcriptStart: null });
       await params.replyOptions?.onPlanUpdate?.({
         title: "Compare context modes",
         steps: [{ step: "Delegate source comparison", status: "completed" }],
@@ -2428,7 +2428,7 @@ describe("mattermost inbound user posts", () => {
       "- Running canary",
     ].join("\n");
     mockState.dispatchInboundMessage.mockImplementation(async (params) => {
-      params.replyOptions?.onAgentRunStart?.("run-markdown-progress");
+      params.replyOptions?.onPreparedAgentRunStart?.({ runId: "run-markdown-progress", transcriptStart: null });
       await params.replyOptions?.onToolStart?.({
         toolCallId: "progress-card-1",
         name: "progress_card",
@@ -2553,7 +2553,7 @@ describe("mattermost inbound user posts", () => {
     let followupReplyOptions:
       | {
           onQueuedFollowupAdmitted?: () => void;
-          onAgentRunStart?: (runId: string) => void;
+          onPreparedAgentRunStart?: (start: { runId: string; transcriptStart: null }) => void;
           onPlanUpdate?: (plan: {
             title: string;
             steps: Array<{ step: string; status: "in_progress" }>;
@@ -2598,7 +2598,7 @@ describe("mattermost inbound user posts", () => {
     await inbound;
 
     followupReplyOptions?.onQueuedFollowupAdmitted?.();
-    followupReplyOptions?.onAgentRunStart?.("run-queued-late-plan");
+    followupReplyOptions?.onPreparedAgentRunStart?.({ runId: "run-queued-late-plan", transcriptStart: null });
     await followupReplyOptions?.onPlanUpdate?.({
       title: "Continue queued work",
       steps: [{ step: "Inspect live state", status: "in_progress" }],
@@ -2757,7 +2757,7 @@ describe("mattermost inbound user posts", () => {
         });
       mockState.dispatchInboundMessage.mockImplementation(async ({ replyOptions }) => {
         replyOptions.onModelSelected({ provider: "provider", model: "different-selection", thinkLevel: undefined });
-        replyOptions.onAgentRunStart("final-run");
+        replyOptions.onPreparedAgentRunStart({ runId: "final-run", transcriptStart: null });
         const delivery = mockState.deliveryPlanObserver.mock.calls.at(-1)![0];
         await expect(delivery.deliver(payload, { kind: "final" })).rejects.toThrow("temporary send failure");
         const result = await delivery.deliver(payload, { kind: "final" });

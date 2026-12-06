@@ -731,7 +731,7 @@ describe("mattermost lifecycle status reactions", () => {
   }
 
   type SourceReplyOptions = {
-    onAgentRunStart: (runId: string) => void;
+    onPreparedAgentRunStart: (start: { runId: string; transcriptStart: null }) => void;
     onToolStart: (payload: { name: string; phase: "start"; toolCallId: string }) => Promise<unknown>;
     onReasoningStream: (payload: { text: string }) => Promise<unknown>;
     onCompactionStart: () => void;
@@ -998,7 +998,7 @@ describe("mattermost lifecycle status reactions", () => {
           vi.useRealTimers();
         }
       }
-      replyOptions!.onAgentRunStart("run-source-only");
+      replyOptions!.onPreparedAgentRunStart({ runId: "run-source-only", transcriptStart: null });
       await vi.waitFor(() =>
         expect(requestedReactionsByPost(mockState.request).get("source-run-only")).toEqual([
           "+eyes", "+brain",
@@ -1042,12 +1042,12 @@ describe("mattermost lifecycle status reactions", () => {
       let own: Promise<void> | undefined;
       try {
         await vi.waitFor(() => expect(ownerOptions).toBeDefined());
-        ownerOptions!.onAgentRunStart("run-prior");
+        ownerOptions!.onPreparedAgentRunStart({ runId: "run-prior", transcriptStart: null });
         own = emitMattermostChannelPost(monitor.socket, {
           id: "independent-source", message: "a separate run despite predicted steer",
         });
         await vi.waitFor(() => expect(ownOptions).toBeDefined());
-        ownOptions!.onAgentRunStart("run-independent");
+        ownOptions!.onPreparedAgentRunStart({ runId: "run-independent", transcriptStart: null });
         await vi.waitFor(() =>
           expect(requestedReactionsByPost(mockState.request).get("independent-source")).toContain("+brain"),
         );

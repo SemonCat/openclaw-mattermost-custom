@@ -48,7 +48,7 @@ type MattermostDraftPreviewDeliverParams = {
   // caller record thread participation on that path too.
   recordThreadParticipation?: () => Promise<void> | void;
   findPostAfterPreview?: (previewPostId: string) => Promise<string | undefined>;
-  preservePreview?: () => Promise<void>;
+  preservePreview?: (payload: ReplyPayload) => Promise<MattermostReplyDeliveryResult | void>;
   mustSendFinalAsNewPost?: () => boolean;
 };
 
@@ -82,11 +82,12 @@ export async function deliverMattermostReplyWithDraftPreview(
     };
   }
 
+  let preservedStatus: MattermostReplyDeliveryResult | undefined;
   if (params.info.kind === "final" && params.payload.isStatusNotice === true) {
-    // Status text ends dispatch, but it is not an authoritative replacement answer.
+    // Status text ends dispatch while preserving assistant answers.
     params.previewLifecycle.beginFinalDelivery();
     params.previewLifecycle.retainPreview();
-    await params.preservePreview?.();
+    preservedStatus = (await params.preservePreview?.(params.payload)) ?? undefined;
   }
 
   let outcome: "text" | "media" = "text";
@@ -95,10 +96,11 @@ export async function deliverMattermostReplyWithDraftPreview(
     params.info.kind === "final" && !params.previewLifecycle.previewFinalized
       ? params.resolvePreviewFinalText(params.payload.text ?? ttsSupplement?.spokenText)
       : undefined;
-  const confirmedPreviewDelivery = previewFinalResolution?.confirmedDelivery;
+  const confirmedPreviewDelivery = preservedStatus ?? previewFinalResolution?.confirmedDelivery;
   const previewFinalDeliveryText = previewFinalResolution?.deliveryText;
   let previewFinalTextAlreadyDelivered =
-    previewFinalResolution?.alreadyDelivered === true && params.payload.isError !== true;
+    (preservedStatus?.visibleReplySent === true || previewFinalResolution?.alreadyDelivered === true) &&
+    params.payload.isError !== true;
   if (
     previewFinalTextAlreadyDelivered &&
     !resolveSendableOutboundReplyParts(params.payload).hasMedia &&

@@ -15,11 +15,24 @@ describe("explicit Mattermost silent delivery", () => {
   it.each([true, false, undefined])("carries silent=%s through public text/media/payload adapters", async (silent) => {
     const requests: Array<{ path: string; body: Record<string, unknown> }> = [];
     const server = createServer((request, response) => {
+      const requestPath = request.url;
+      if (request.method !== "POST" ||
+          (requestPath !== "/api/v4/posts" && requestPath !== "/api/v4/posts?silent=true")) {
+        response.writeHead(404).end();
+        return;
+      }
       let body = "";
       request.setEncoding("utf8");
       request.on("data", (chunk) => { body += chunk; });
       request.on("end", () => {
-        requests.push({ path: request.url!, body: JSON.parse(body) });
+        let payload: Record<string, unknown>;
+        try {
+          payload = JSON.parse(body);
+        } catch {
+          response.writeHead(400).end();
+          return;
+        }
+        requests.push({ path: requestPath, body: payload });
         response.writeHead(201, { "content-type": "application/json" });
         response.end(JSON.stringify({ id: `post-${requests.length}`, channel_id: channelId }));
       });

@@ -347,20 +347,22 @@ describe("native session-card projection after automatic input", () => {
     },
   );
 
-  it("settles an admitted exec wake on the exact final message lifecycle receipt", async () => {
+  it.each(["empty", "visible"] as const)("settles an admitted exec wake on an exact %s final message receipt", async (disposition) => {
     const f = await fixture({ yielded: true, noChildren: true });
     const runId = "exec-wake";
     const terminalReceipt = { runId, sessionId: target.sessionId, sourceReplyDelivered: true,
+      terminalDisposition: disposition === "visible" ? "visible" : "not-visible",
       successfulToolNames: ["progress_card", "message"] };
     const lifecycle = { phase: "end", stopReason: "toolUse", aborted: false, executionSettled: true,
-      terminalReply: { disposition: "empty" }, terminalReceipt };
+      terminalReply: { disposition }, terminalReceipt };
     try {
       await f.finish();
       f.emit({ role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId: "older-run" } });
       f.emit(nativeSave(runId));
       for (const unproven of [
         { executionSettled: false },
-        { terminalReply: { disposition: "visible" } },
+        { terminalReply: { disposition: "visible" },
+          terminalReceipt: { ...terminalReceipt, terminalDisposition: "not-visible" } },
         { terminalReceipt: { ...terminalReceipt, sourceReplyDelivered: false } },
         { terminalReceipt: { ...terminalReceipt, successfulToolNames: ["progress_card"] } },
         { terminalReceipt: { ...terminalReceipt, runId: "different-run" } },
@@ -558,6 +560,27 @@ describe("committed native task-card continuation retention", () => {
 
 
 describe("continuation ownership and terminal fences", () => {
+  it("finishes previous tracking after the original presentation returns", async () => {
+    const f = await fixture({ yielded: true, noChildren: true });
+    try {
+      const finishPreviousTracking = f.bridge.retireSession(target.sessionKey);
+      expect(finishPreviousTracking).toBeTypeOf("function");
+      finishPreviousTracking?.();
+      await drain();
+      expect(f.message()).toContain("Task progress · In progress");
+
+      await f.finish();
+      f.complete({});
+      await drain();
+      expect(f.message()).toContain("Task progress · Incomplete");
+      expect(f.message()).toContain("Progress tracking ended when a new turn started in this thread.");
+      expect(f.request.mock.calls.map(([path]) => path)).toEqual([
+        "/posts?silent=true",
+        "/posts/original-card/patch",
+      ]);
+    } finally { f.bridge.stop(); }
+  });
+
   it.each([
     { phase: "end", expected: "Completed" },
     { phase: "error", expected: "Failed" },
