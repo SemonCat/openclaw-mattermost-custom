@@ -309,6 +309,7 @@ export function registerMattermostInteractions(params: {
         return;
       }
       const { channelDisplay, channelId, kind, route, thread, to } = eventPlan;
+      const channelIngress = button.admitted?.channelIngress;
       const bodyText = button.callbackValue !== undefined
         ? `[Button callback: user @${button.userName} selected ${JSON.stringify(button.actionName)}; callback data ${JSON.stringify(button.callbackValue)}]`
         : button.selectedValue === undefined
@@ -318,15 +319,15 @@ export function registerMattermostInteractions(params: {
         Body: bodyText,
         BodyForAgent: bodyText,
         RawBody: bodyText,
-        CommandBody: bodyText,
+        CommandBody: channelIngress ? "" : bodyText,
         ConversationLabel: `mattermost:${button.userName}`,
         GroupSubject: kind !== "direct" ? channelDisplay || button.channelId : undefined,
         SenderName: button.userName,
         MessageSid: interactionMessageSid,
         Timestamp: Date.now(),
         WasMentioned: true,
-        CommandAuthorized: false,
-      }, button.admitted?.channelIngress);
+        CommandAuthorized: channelIngress?.commandAccess.authorized ?? false,
+      }, channelIngress);
       const { deliveryBarrier, replyOptions, replyPipeline, tableMode, textLimit } =
         eventPlan.createReplyPlan();
       await core.channel.inbound.dispatch({

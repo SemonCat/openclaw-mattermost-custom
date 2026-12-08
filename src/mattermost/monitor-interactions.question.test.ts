@@ -353,16 +353,32 @@ describe("Mattermost question interactions", () => {
     expect(mocks.resolveOption).not.toHaveBeenCalled();
   });
 
-  it("dispatches a durable button under its current turn-bound ingress decision", async () => {
+  it.each([true, false])("preserves durable button command access (%s) with no command text", async (authorized) => {
     const actual = await vi.importActual<typeof import("./interactions.js")>("./interactions.js");
     const auth = await vi.importActual<typeof import("./monitor-auth.js")>("./monitor-auth.js");
     mocks.authorize.mockImplementationOnce(auth.authorizeMattermostCommandInvocation);
-    const channelCfg = { channels: { mattermost: { groupPolicy: "open" } } };
+    actual.setInteractionSecret("main", "test-durable-button-secret");
+    const channelCfg = {
+      channels: { mattermost: {
+        groupPolicy: "open",
+        groupAllowFrom: [authorized ? "user-1" : "user-2"],
+        replyToMode: "all",
+      } },
+    };
+    const props = buildButtonProps({
+      accountId: "main", channelId: "chan-1", callbackUrl: "https://gateway.example/cb",
+      buttons: [{ id: "review", text: "Review", context: { oc_callback: 1, callback_data: "/skill code-review" } }],
+    })!;
+    const action = (props.attachments as Array<{
+      actions: Array<{ id: string; integration: { context: Record<string, unknown> } }>;
+    }>)[0].actions[0];
+    const post = { id: "post-1", channel_id: "chan-1", user_id: "bot", root_id: "root-1", props };
+    const { _token: _token, ...context } = action.integration.context;
     const resolveStable = vi.fn(resolveStableChannelMessageIngress);
     const buildContext = vi.fn(buildChannelInboundEventContext);
     const dispatch = vi.fn(async () => {});
     const enqueueSystemEvent = vi.fn();
-    const request = vi.fn(async () => ({}));
+    const request = vi.fn(async () => post);
     setMattermostRuntime({ system: { enqueueSystemEvent } } as never);
     captureOptions(undefined, {
       cfg: channelCfg,
@@ -383,15 +399,16 @@ describe("Mattermost question interactions", () => {
     const interaction = {
       payload: { channel_id: "chan-1", post_id: "post-1", user_id: "user-1" },
       userName: "ada",
-      actionId: "review",
+      actionId: action.id,
       actionName: "Review",
       originalMessage: "Proceed?",
-      context: {},
-      post: { id: "post-1", channel_id: "chan-1", root_id: "root-1" },
+      context,
+      post,
     } satisfies MattermostValidatedInteraction;
     await actual.createMattermostInteractionProcessor(mocks.createProcessor.mock.calls[0][0])(interaction);
 
-    const messageId = buildMattermostButtonInteractionMessageSid({ postId: "post-1", actionId: "review" });
+    const messageId = buildMattermostButtonInteractionMessageSid({ postId: "post-1", actionId: action.id });
+    expect(request).toHaveBeenCalledExactlyOnceWith("/posts/post-1");
     expect(mocks.authorize).toHaveBeenCalledOnce();
     expect(resolveStable).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       subject: expect.objectContaining({ stableId: "user-1" }),
@@ -404,16 +421,25 @@ describe("Mattermost question interactions", () => {
         inboundEventKind: "user_request",
       },
     }));
+    const channelIngress = await resolveStable.mock.results[0]?.value;
+    expect(channelIngress?.commandAccess.authorized).toBe(authorized);
     expect(buildContext).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       messageId,
-      channelIngress: await resolveStable.mock.results[0]?.value,
+      channelIngress,
     }));
     expect(enqueueSystemEvent).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.objectContaining({
       sessionKey: "agent:main:mattermost:chan-1:thread:root-1",
     }));
     expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
       ctxPayload: expect.objectContaining({
-        MessageSid: messageId, MessageThreadId: "root-1", CommandAuthorized: false,
+        MessageSid: messageId,
+        MessageThreadId: "root-1",
+        CommandAuthorized: authorized,
+        CommandBody: "",
+        BodyForCommands: "",
+        commandText: "",
+        CommandTurn: expect.objectContaining({ source: "message", body: "" }),
+        BodyForAgent: '[Button callback: user @ada selected "Review"; callback data "/skill code-review"]',
       }),
     }));
   });

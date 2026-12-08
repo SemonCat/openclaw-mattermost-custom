@@ -168,7 +168,10 @@ export async function buildMattermostEventPlan(
             parentSessionKey: thread.parentSessionKey,
           },
           reply: { to, replyToId: thread.effectiveReplyToId },
-          message: { rawBody },
+          message: {
+            rawBody,
+            commandBody: typeof context.CommandBody === "string" ? context.CommandBody : undefined,
+          },
           access: { commands: channelIngress.commandAccess },
           media: context.media,
           extra: inboundContext,
