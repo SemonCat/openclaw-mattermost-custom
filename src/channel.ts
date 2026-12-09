@@ -369,13 +369,15 @@ function resolveMattermostAutoThreadId(params: {
   return replyToId;
 }
 
+const MATTERMOST_NATIVE_ID_PATTERN = /^[a-z0-9]{26}$/i;
+
 function normalizeMattermostThreadTarget(raw: string | undefined): string | undefined {
   const normalized = raw ? normalizeMattermostMessagingTarget(raw) : undefined;
   if (normalized) {
     return normalized;
   }
   const trimmed = normalizeOptionalString(raw);
-  return trimmed && /^[a-z0-9]{26}$/i.test(trimmed) ? `channel:${trimmed}` : undefined;
+  return trimmed && MATTERMOST_NATIVE_ID_PATTERN.test(trimmed) ? `channel:${trimmed}` : undefined;
 }
 
 function matchesMattermostToolContextTarget(params: {
@@ -425,7 +427,11 @@ function buildMattermostThreadingToolContext(params: {
   return {
     currentChannelId,
     currentThreadTs,
-    currentMessageId: params.context.CurrentMessageId,
+    // An explicit undefined suppresses the host's fallback to synthetic turn IDs.
+    currentMessageId:
+      currentMessageId && MATTERMOST_NATIVE_ID_PATTERN.test(currentMessageId)
+        ? currentMessageId
+        : undefined,
     replyToMode: hasExistingThread ? "all" : configuredReplyToMode,
     hasRepliedRef: params.hasRepliedRef,
     sameChannelThreadRequired: Boolean(currentThreadTs),

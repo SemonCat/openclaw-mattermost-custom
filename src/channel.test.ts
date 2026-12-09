@@ -370,19 +370,46 @@ describe("mattermostPlugin", () => {
           context: {
             To: "channel:C1",
             ChatType: "channel",
-            CurrentMessageId: "child-1",
-            MessageThreadId: "root-1",
+            CurrentMessageId: "tqfek9psh7fw8mpa5berwyytqw",
+            MessageThreadId: "kqfek9psh7fw8mpa5berwyytqw",
           },
           hasRepliedRef,
         }),
       ).toEqual({
         currentChannelId: "channel:C1",
-        currentThreadTs: "root-1",
-        currentMessageId: "child-1",
+        currentThreadTs: "kqfek9psh7fw8mpa5berwyytqw",
+        currentMessageId: "tqfek9psh7fw8mpa5berwyytqw",
         replyToMode: "all",
         hasRepliedRef,
         sameChannelThreadRequired: true,
       });
+    });
+
+    it("omits an inherited cron turn ID as an implicit reply target", () => {
+      const threading = mattermostPlugin.threading!;
+      const cfg = { channels: { mattermost: { replyToMode: "first" as const } } };
+      const hasRepliedRef = { value: false };
+      const to = "channel:tqfek9psh7fw8mpa5berwyytqw";
+      const threadRootId = "kqfek9psh7fw8mpa5berwyytqw";
+      const context = {
+        To: to,
+        CurrentMessageId: "3f2b8c1e-9d4a-4f6b-8e2d-88fe34b49267",
+      };
+      const flat = threading.buildToolContext!({ cfg, context, hasRepliedRef });
+      expect(flat).toHaveProperty("currentMessageId", undefined);
+      expect(flat?.replyToMode).toBe("first");
+      expect(hasRepliedRef.value).toBe(false);
+      expect(threading.resolveAutoThreadId!({ cfg, to, toolContext: flat })).toBeUndefined();
+      expect(threading.resolveAutoThreadId!({ cfg, to, toolContext: flat, replyToId: threadRootId }))
+        .toBe(threadRootId);
+
+      const threaded = threading.buildToolContext!({
+        cfg,
+        context: { ...context, MessageThreadId: threadRootId },
+        hasRepliedRef,
+      });
+      expect(threaded?.currentThreadTs).toBe(threadRootId);
+      expect(threading.resolveAutoThreadId!({ cfg, to, toolContext: threaded })).toBe(threadRootId);
     });
 
     it.each(["first", "batched"] as const)(
@@ -405,8 +432,8 @@ describe("mattermostPlugin", () => {
           context: {
             To: "channel:C1",
             ChatType: "channel",
-            CurrentMessageId: "post-1",
-            MessageThreadId: "post-1",
+            CurrentMessageId: "tqfek9psh7fw8mpa5berwyytqw",
+            MessageThreadId: "tqfek9psh7fw8mpa5berwyytqw",
           },
         });
 
