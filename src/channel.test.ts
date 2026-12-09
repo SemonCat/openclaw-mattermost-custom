@@ -848,15 +848,15 @@ describe("mattermostPlugin", () => {
       const discovery = mattermostPlugin.actions?.describeMessageTool?.({ cfg });
 
       expect(discovery?.actions).toContain("download-file");
-      expect(discovery?.schema).toMatchObject({
+      expect(discovery?.schema).toContainEqual(expect.objectContaining({
         properties: {
-          fileId: { type: "string" },
-          postId: { type: "string" },
-          messageId: { type: "string" },
+          fileId: expect.objectContaining({ type: "string" }),
+          postId: expect.objectContaining({ type: "string" }),
+          messageId: expect.objectContaining({ type: "string" }),
         },
         actions: ["download-file"],
         visibility: "current-channel",
-      });
+      }));
     });
 
     it("dispatches download-file with the trusted current-conversation context", async () => {
@@ -945,10 +945,13 @@ describe("mattermostPlugin", () => {
 
       const discovery = mattermostPlugin.actions?.describeMessageTool?.({ cfg });
       expect(discovery?.capabilities).toContain("presentation");
-      expect(discovery?.schema).toMatchObject({
-        actions: ["download-file"],
-        visibility: "current-channel",
-      });
+      expect(discovery?.schema).toContainEqual(
+        expect.objectContaining({
+          actions: ["send"],
+          visibility: "current-channel",
+          properties: { quotePostId: expect.objectContaining({ type: "string" }) },
+        }),
+      );
     });
 
     it("prepares supported sends for the core durable lifecycle", async () => {

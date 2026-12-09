@@ -12,6 +12,7 @@ const row = (n = 1) => ({ id: pid(n), channel_id: C, user_id: U, root_id: "", me
 function provider(body: unknown = { order: [pid(1)], posts: { [pid(1)]: row() } }, channel: Record<string, unknown> = {}, status = 200) {
   return vi.fn<typeof fetch>(async (url, init) => {
     if (String(url).includes("/posts/search")) return Response.json(body, { status });
+    if (String(url).endsWith("/users/ids")) return Response.json([{ id: U, username: "ada", email: "never returned" }]);
     return Response.json({ id: C, type: "O", name: "engineering", team_id: T, ...channel });
   });
 }
@@ -52,7 +53,7 @@ describe("public bounded Mattermost search", () => {
     if (enabled) {
       await expect(dispatched).resolves.toMatchObject({ details: { messages: [{ id: pid(1) }] } });
       await expect(direct()).resolves.toMatchObject({ messages: [{ id: pid(1) }] });
-      expect(fetchImpl).toHaveBeenCalledTimes(4);
+      expect(fetchImpl).toHaveBeenCalledTimes(6);
     } else {
       await expect(dispatched).rejects.toThrow("search is disabled");
       await expect(direct()).rejects.toThrow("search is disabled");
@@ -80,7 +81,7 @@ describe("public bounded Mattermost search", () => {
       if (enabled) {
         await expect(dispatched).resolves.toMatchObject({ details: { messages: [{ id: pid(1) }] } });
         await expect(direct()).resolves.toMatchObject({ messages: [{ id: pid(1) }] });
-        expect(fetchImpl).toHaveBeenCalledTimes(4);
+        expect(fetchImpl).toHaveBeenCalledTimes(6);
       } else {
         await expect(dispatched).rejects.toThrow("search is disabled");
         await expect(direct()).rejects.toThrow("search is disabled");
@@ -98,12 +99,13 @@ describe("public bounded Mattermost search", () => {
   it("dispatches an authorized current channel query using channel NAME and required AND body", async () => {
     const fetchImpl = provider();
     const result = await dispatch(cfg(true), fetchImpl, { senderId: U });
-    expect(result.details).toMatchObject({ channelId: C, messages: [{ id: pid(1), snippet: "deployment details", threadId: pid(1), permalink: `https://mm.example/_redirect/pl/${pid(1)}` }], truncated: false, completeness: "unknown" });
+    expect(result.details).toMatchObject({ channelId: C, messages: [{ id: pid(1), senderId: U, senderName: "ada", snippet: "deployment details", threadId: pid(1), permalink: `https://mm.example/_redirect/pl/${pid(1)}` }], truncated: false, completeness: "unknown" });
     expect(JSON.stringify(result)).not.toContain("never returned");
     const [url, init] = fetchImpl.mock.calls[1];
     expect(url).toBe(`https://mm.example/api/v4/teams/${T}/posts/search`);
     expect(JSON.parse(init!.body as string)).toEqual({ terms: "deployment in:engineering", is_or_search: false, include_deleted_channels: false });
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl.mock.calls[2]?.[0]).toBe("https://mm.example/api/v4/users/ids");
+    expect(JSON.parse(String(fetchImpl.mock.calls[2]?.[1]?.body))).toEqual([U]);
   });
   it("rejects injected operators and invalid budgets before provider access", async () => {
     for (const params of [{ query: "" }, { query: "in:other" }, { query: "from:owner" }, { query: "x OR y" }, { query: "-in:other" }, { query: "x".repeat(201) }, { limit: 51 }, { limit: Infinity }, { senderId: "owner" }]) {
@@ -151,7 +153,7 @@ describe("public bounded Mattermost search", () => {
     expect(details.messages.reduce((sum, m) => sum + m.snippet.length, 0)).toBe(12000);
     expect(details.truncated).toBe(true);
     expect(details.completeness).toBe("unknown");
-    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(result.details).toMatchObject({ sourceCount: 60, orderedCount: 60, eligibleCount: 60, outputCount: 24 });
   });
   it("counts every validated source row before deleted/sender filtering and rejects oversized source maps", async () => {

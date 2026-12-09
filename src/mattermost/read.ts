@@ -10,7 +10,9 @@ import {
   createMattermostClient,
   fetchMattermostChannel,
   fetchMattermostChannelPosts,
+  fetchMattermostUsersByIds,
   type MattermostChannel,
+  type MattermostClient,
   type MattermostFetch,
   type MattermostPost,
 } from "./client.js";
@@ -110,7 +112,7 @@ export async function readMattermostMessages(params: {
   accountId?: string | null;
   context: ReadContext;
   fetchImpl?: MattermostFetch;
-}): Promise<{ messages: MattermostPost[]; hasMore: boolean }> {
+}): Promise<{ messages: (MattermostPost & { senderName?: string })[]; hasMore: boolean }> {
   const account = resolveMattermostAccount({ cfg: params.cfg, accountId: params.accountId });
   if (!account.enabled) {
     throw new Error(`Mattermost account "${account.accountId}" is disabled`);
@@ -129,11 +131,42 @@ export async function readMattermostMessages(params: {
   });
   await authorizeMattermostReadTarget({ ...params, account, client });
 
-  return await fetchMattermostChannelPosts(client, params.channelId, {
+  const result = await fetchMattermostChannelPosts(client, params.channelId, {
     limit: params.limit,
     before: params.before,
     after: params.after,
   });
+  const names = await resolveMattermostPostAuthorNames(
+    client,
+    result.messages.flatMap((post) =>
+      post.channel_id === params.channelId && !post.delete_at && post.user_id ? [post.user_id] : [],
+    ),
+  );
+  return {
+    ...result,
+    messages: result.messages.map((post) => {
+      const senderName = post.channel_id === params.channelId && !post.delete_at && post.user_id
+        ? names.get(post.user_id)
+        : undefined;
+      return senderName ? { ...post, senderName } : post;
+    }),
+  };
+}
+
+export async function resolveMattermostPostAuthorNames(
+  client: MattermostClient,
+  senderIds: readonly string[],
+): Promise<Map<string, string>> {
+  const ids = [...new Set(senderIds.filter((id) => /^[a-z0-9]{26}$/i.test(id)))].slice(0, 200);
+  const requested = new Set(ids);
+  const users = await fetchMattermostUsersByIds(client, ids, 2_000).catch(() => []);
+  const names = new Map<string, string>();
+  for (const user of users) {
+    if (requested.has(user.id) && user.username && /^[a-z0-9._-]{1,64}$/i.test(user.username)) {
+      names.set(user.id, user.username);
+    }
+  }
+  return names;
 }
 
 /** Shared authority boundary for history and search; provider membership alone is insufficient. */

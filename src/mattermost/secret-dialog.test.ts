@@ -22,6 +22,13 @@ function createClient(request = vi.fn(async () => ({}))): MattermostClient {
 
 const SECRET_PROMPT = `🔑 Agent requests credential LANGFUSE_SECRET_KEY (secret). Reply is disabled for secrets — open to provide it: https://openclaw.example/ask/${QUESTION_ID}`;
 
+vi.mock("openclaw/plugin-sdk/question-gateway-runtime", async (original) => {
+  const actual = await original<typeof import("openclaw/plugin-sdk/question-gateway-runtime")>();
+  return {
+    questionGatewayRuntime: { ...actual.questionGatewayRuntime, resolveSecret: vi.fn() },
+  };
+});
+
 describe("Mattermost secret prompt button", () => {
   it("adds a signed-provider action only for the canonical secret prompt", () => {
     const result = buildMattermostSecretPromptButton({
@@ -110,10 +117,10 @@ describe("Mattermost secret dialog controller", () => {
     expect(body.dialog.state).not.toContain("LANGFUSE_SECRET_KEY");
   });
 
-  it("submits the secret directly to canonical question.resolve without echoing it", async () => {
+  it.each(["answered", "denied"] as const)("passes the verified caller for hosted secret resolution (%s)", async (status) => {
     setInteractionSecret("acct", "bot-token");
     const resolveSecretQuestion = vi.fn(async () => ({
-      status: "answered" as const,
+      status,
       questionId: "secret_value",
     }));
     const request = vi.fn(async () => ({}));
@@ -158,12 +165,15 @@ describe("Mattermost secret dialog controller", () => {
       cancelled: false,
     });
 
-    expect(result).toEqual({ statusCode: 200, body: {} });
+    expect(result).toEqual(status === "answered"
+      ? { statusCode: 200, body: {} }
+      : { statusCode: 403, body: { error: "Credential submission is not authorized" } });
     expect(resolveSecretQuestion).toHaveBeenCalledWith({
       cfg,
       questionId: QUESTION_ID,
       secretValue: secret,
-      senderId: `mattermost:${USER_ID}`,
+      version: 2,
+      caller: { channelId: "mattermost", accountId: "acct", senderId: USER_ID },
       clientDisplayName: `Mattermost credential (${USER_ID})`,
     });
     expect(JSON.stringify(result)).not.toContain(secret);

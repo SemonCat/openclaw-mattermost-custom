@@ -207,28 +207,46 @@ function describeMattermostMessageTool({
   return {
     actions,
     capabilities: enabledAccounts.length > 0 ? ["presentation"] : [],
-    ...(actions.includes("download-file")
+    ...(actions.includes("send")
       ? {
-          schema: {
-            properties: {
-              fileId: {
-                type: "string",
-                description:
-                  "Mattermost file ID from the attachment metadata of the post to download.",
+          schema: [
+            {
+              properties: {
+                quotePostId: {
+                  type: "string",
+                  description:
+                    "Mattermost post ID to quote in the current channel and thread. " +
+                    "Keep threadId as the thread root, not the quoted reply ID.",
+                },
               },
-              postId: {
-                type: "string",
-                description:
-                  "Mattermost post ID that currently owns the file. Required together with fileId.",
-              },
-              messageId: {
-                type: "string",
-                description: "Alias for postId for download-file.",
-              },
+              actions: ["send"],
+              visibility: "current-channel",
             },
-            actions: ["download-file"],
-            visibility: "current-channel",
-          } as never,
+            ...(actions.includes("download-file")
+              ? [
+                  {
+                    properties: {
+                      fileId: {
+                        type: "string",
+                        description:
+                          "Mattermost file ID from the attachment metadata of the post to download.",
+                      },
+                      postId: {
+                        type: "string",
+                        description:
+                          "Mattermost post ID that currently owns the file. Required together with fileId.",
+                      },
+                      messageId: {
+                        type: "string",
+                        description: "Alias for postId for download-file.",
+                      },
+                    },
+                    actions: ["download-file"],
+                    visibility: "current-channel",
+                  },
+                ]
+              : []),
+          ] as never,
         }
       : {}),
   };
@@ -459,7 +477,7 @@ const mattermostMessageActions: ChannelMessageActionAdapter = {
   describeMessageTool: describeMattermostMessageTool,
   extractToolSend: ({ args }) => extractMattermostToolSend(args),
   extractToolSendResult: ({ result, send }) => extractMattermostToolSendResult(result, send),
-  prepareSendPayload: ({ ctx, payload }) => {
+  prepareSendPayload: async ({ ctx, to, payload, replyToId, threadId }) => {
     if (ctx.action !== "send") {
       return null;
     }
@@ -467,8 +485,19 @@ const mattermostMessageActions: ChannelMessageActionAdapter = {
     const attachmentText =
       typeof ctx.params.attachmentText === "string" ? ctx.params.attachmentText : undefined;
     const existingMattermostData = readMattermostPayloadData(payload);
+    const quote =
+      ctx.params.quotePostId === undefined
+        ? undefined
+        : await (await import("./mattermost/quote.js")).prepareMattermostPostQuote({
+            ctx,
+            to,
+            postId: ctx.params.quotePostId,
+            replyToId,
+            threadId,
+          });
     return {
       ...payload,
+      ...(quote ? { text: [quote, payload.text].filter(Boolean).join("\n\n") } : {}),
       ...(mediaUrls.length ? { mediaUrl: mediaUrls[0], mediaUrls } : {}),
       ...(attachmentText !== undefined || payload.presentation
         ? {

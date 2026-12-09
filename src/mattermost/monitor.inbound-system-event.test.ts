@@ -508,6 +508,8 @@ function createRuntimeCore(
     agent: {
       session: {
         getSessionEntry: mockState.getSessionEntry,
+        getSessionEntryAsync: async (params: Parameters<typeof mockState.getSessionEntry>[0]) =>
+          mockState.getSessionEntry(params),
         listSessionEntries: mockState.listSessionEntries,
       },
     },

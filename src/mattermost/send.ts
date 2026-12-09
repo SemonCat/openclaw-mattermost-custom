@@ -69,7 +69,11 @@ import {
 import { registerMattermostQuestionDelivery } from "./question-finalization.js";
 import { MATTERMOST_V12_TEXT_LIMIT, resolveMattermostTextLimit } from "./text-limits.js";
 import { createMattermostQuestionRpc } from "./question-rpc.js";
-import { buildMattermostQuestionFormButton, readMattermostQuestion } from "./question-dialog.js";
+import {
+  buildMattermostQuestionFormButton,
+  canResolveMattermostQuestionAnswers,
+  readMattermostQuestion,
+} from "./question-dialog.js";
 import { renderQuestionElements } from "./form-schema.js";
 import { mattermostWorkDetailsProps } from "./work-details.js";
 
@@ -571,7 +575,7 @@ export async function sendMessageMattermost(
   client.assertRequestCurrent?.();
   let props = opts.props;
   let buttons = opts.buttons;
-  if (!props && !buttons?.length && opts.questionId &&
+  if (!props && !buttons?.length && opts.questionId && canResolveMattermostQuestionAnswers() &&
     resolveMattermostTextLimit({ baseUrl: client.baseUrl }) === MATTERMOST_V12_TEXT_LIMIT) {
     try {
       const question = await readMattermostQuestion(createMattermostQuestionRpc(() => cfg), opts.questionId);

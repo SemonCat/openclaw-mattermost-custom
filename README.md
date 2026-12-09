@@ -37,11 +37,11 @@ self-contained plugin artifact, then install that artifact into OpenClaw's
 managed plugin directory:
 
 ```bash
-mkdir -p .artifacts/releases/adapt-2026.12.5
+mkdir -p .artifacts/releases/adapt-2026.12.6
 npm run build
-npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.5
+npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.6
 openclaw plugins install \
-  ./.artifacts/releases/adapt-2026.12.5/openclaw-mattermost-custom-2026.12.5.tgz --force
+  ./.artifacts/releases/adapt-2026.12.6/openclaw-mattermost-custom-2026.12.6.tgz --force
 ```
 
 Do not use `plugins install --link` or add this source checkout to
@@ -111,7 +111,7 @@ Compared with the official plugin, this build preserves:
 - Channel/sender tool policies through the published host's shared policy pipeline.
 - Up to ten ordered attachments on one post, including ordinary inbound replies.
 
-This artifact targets the published OpenClaw `2026.12.5` SDK and requires an
+This artifact targets the published OpenClaw `2026.12.6` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.12.1`; this does
 not establish the runtime version of an installed Gateway.
@@ -193,8 +193,9 @@ protected secret-entry flow.
 
 ### Native choice forms
 
-On a verified Mattermost 12+ server, ordinary `ask_user` prompts with multiple
-questions or `multiSelect: true` receive one **Fill form** button. It opens the
+On a verified Mattermost 12+ server with the hosted `resolveAnswers` runtime,
+ordinary `ask_user` prompts with multiple questions or `multiSelect: true`
+receive one **Fill form** button. It opens the
 same dialog on mobile and web. Multi-select questions use multi-select menus
 and matrices show one menu per row. Single-choice questions use dropdowns.
 The dialog preserves the original question text and optional Other input.
@@ -202,9 +203,11 @@ The dialog preserves the original question text and optional Other input.
 Multi-select wire values use opaque tokens, so the mobile app's
 comma-separated serialization cannot split commas inside an original answer.
 
-The form submits all question answers to the original pending Gateway question.
-It does not create a second inbound agent turn. Unknown/older servers and
-unavailable or unsupported questions retain the host's text/Web UI fallback.
+The form submits all answers and the verified clicker's channel, account and
+sender to the original Gateway question. The host enforces the question's
+answer-ownership policy and resolves it without a second agent turn. Stock
+12.6 hosts, older Mattermost servers and unsupported questions retain the
+host's text/Web UI fallback.
 The dialog supports up to 50 options per question. Larger questions use the
 text/Web UI fallback.
 
@@ -252,7 +255,7 @@ per matrix. IDs use lowercase letters, digits and underscores, starting with a
 letter. Display labels are safely shortened to the server's UTF-8 byte limit.
 Forms accept ordinary choices only; credentials use the protected secret flow.
 
-The tool is bound to the host-provided account, channel, thread and session;
+The tool is bound to the host-provided requester, account, channel, thread and session;
 its arguments cannot choose a different destination. The default wait is 90
 seconds, configurable with `timeoutSeconds` from 15 to 120. The host's tool/run
 deadline can end the wait earlier. Closing a dialog leaves the question pending
@@ -269,8 +272,9 @@ answers. A lost resolution response is read back rather than blindly replayed.
 Terminal question finalization removes the form control.
 
 The plugin uses the published SDK's authenticated loopback `GatewayClient` with
-only `operator.questions` scope. It does not use the official-plugin-only
-`runtime.gateway` permission or create device credentials. Gateway shared
+only `operator.questions` scope for question reads and the separately
+requester-bound `mattermost_form` lifecycle. Ordinary `ask_user` form
+submissions use the hosted answer resolver. Gateway shared
 token/password authentication must resolve in the active runtime environment;
 TLS uses normal certificate validation. Native dialogs need a user click's
 short-lived trigger, so the model cannot open a modal without the button click.
@@ -299,6 +303,12 @@ Deferred Mattermost ingress releases its lane so later input in that channel/thr
 can reach core while the earlier claim remains in the durable SQLite spool. Release
 is not completion: existing heartbeat, adoption, cancellation, retry and restart
 recovery still own the earlier input. Core decides follow-up/steer ordering.
+
+After a short disconnect, the running monitor requests any events Mattermost
+still retains for that WebSocket connection. Replayed posts pass through the
+same durable queue and sender checks as live posts. If the server cannot replay
+the gap, the monitor logs it and resumes with new events. See
+[WebSocket reconnect recovery](docs/mattermost-websocket-reconnect.md).
 
 Run `/fork [title]` from the reply box of an existing public or private
 Mattermost channel thread. The command appears in autocomplete when native
@@ -572,6 +582,34 @@ returned snippets. `truncated` reports local result/text truncation.
 and provider caps and index freshness are unknown. API/index errors are reported
 as errors, rather than represented as an empty successful search.
 
+Search and channel history reads add `senderName` (the Mattermost username) to
+returned posts when available, without replacing stable sender IDs. The plugin
+looks up distinct authors in one bounded request after the read is authorized.
+If the lookup is unavailable, the original results still return with IDs.
+
+### Quote a specific post
+
+For a `message` tool `send` in the current Mattermost channel, use `quotePostId`
+for the particular post and keep `threadId` as the original thread root:
+
+```json
+{
+  "action": "send",
+  "channel": "mattermost",
+  "target": "channel:cccccccccccccccccccccccccc",
+  "threadId": "rrrrrrrrrrrrrrrrrrrrrrrrrr",
+  "quotePostId": "qqqqqqqqqqqqqqqqqqqqqqqqqq",
+  "message": "I will follow up on this."
+}
+```
+
+Use a native channel ID and a post in that same thread. For an unthreaded send,
+omit `threadId` and quote a top-level post in the current channel. The excerpt is
+limited to 240 characters, renders as literal text, and does not repeat mentions
+or copy attachments. The **Original message** link opens the exact quoted post,
+including when it was a reply rather than the root; quoting does not move the send
+to another thread. Unavailable or out-of-scope quotes fail before the send.
+
 ### Room history and source corrections
 
 The first admitted top-level room turn after restart or session reset can recover
@@ -782,12 +820,15 @@ Native approval eligibility, account selection, target resolution and runtime
 availability use the public asynchronous SDK contracts; stable approvers,
 origin/DM/both delivery and canonical terminal decisions retain their rules.
 
-Secret requests originating in Mattermost include an **Enter credential** button. It opens a
-Mattermost password dialog for the requested secret. The submitted value is handled synchronously
+With the maintained v2 `resolveSecret` runtime, secret requests originating in
+Mattermost include an **Enter credential** button. It opens a Mattermost
+password dialog for the requested secret. The submitted value is handled synchronously
 by the authenticated plugin callback route and sent through OpenClaw's store-bound secret-question
 resolver; it is never posted to the conversation or written to the durable interaction queue. Only
-stable Mattermost users accepted by the approval/owner allowlist may open or submit the dialog. The
-Web UI link remains available for reviewing host restrictions and as a fallback.
+stable Mattermost users accepted by the approval/owner allowlist may open or submit the dialog.
+The resolver receives the verified channel, account and sender for the host's
+ownership check. The Web UI link remains available for reviewing host
+restrictions and is the fallback when the resolver is absent.
 
 Validated button callbacks are stored before Mattermost receives HTTP 200.
 They use a separate `interactions.sqlite` queue under the plugin state directory,
@@ -996,6 +1037,13 @@ settles its task debt; session replacement, account stop, or the bounded custody
 lifetime also revoke it. Rejected adoption or an unavailable confirmation read
 keeps ordinary final delivery; abort and session replacement still stop stale work.
 
+When the host offers the same capability on a status notice for a yielded
+background command, the progress preview can also follow that command without
+a task card. With tool progress enabled, Mattermost keeps the waiting text and
+the host's prepared activity in one **Work details** post in the source thread.
+If no preview exists yet, Mattermost creates a silent one for the handoff. A
+host that does not offer custody can still send the ordinary status notice.
+
 Current host-adopted custody preserves the original card's observation across
 same-session input. Each input clears previous run/tool correlation; only a fresh
 trusted settle from an already-known child can authorize subsequent committed
@@ -1169,8 +1217,8 @@ The package build bundles plugin-owned TypeScript only. OpenClaw Plugin SDK,
 the plugin's declared runtime dependencies. This keeps OpenClaw core code and
 state migrations out of the plugin artifact.
 
-This release targets the published OpenClaw `2026.12.5` SDK and requires host
-and plugin API `>=2026.12.5`. Earlier hosts are not covered by this build's
+This release targets the published OpenClaw `2026.12.6` SDK and requires host
+and plugin API `>=2026.12.6`. Earlier hosts are not covered by this build's
 compatibility checks. The build verifies every emitted SDK subpath and named
 binding against the exact dev dependency in this checkout's `node_modules`;
 linked host checkouts and Gateway host overrides are not used.
@@ -1192,7 +1240,17 @@ changes in this repo's `src/`. Recheck the downstream command, callback,
 reaction, and trigger-cap behavior when upstream touches the corresponding
 files.
 
-### OpenClaw 2026.12.5 adaptation
+### OpenClaw 2026.12.6 adaptation
+
+This release builds against `v2026.12.6`
+(`d2bdde99bd3e4ff2907e70c001901982f83492ce`). Native single-choice, multi-form
+and secret interactions carry the verified Mattermost caller to the host.
+The maintained host supplies the optional resolvers for multi-form and secret
+submission. The validated background-exec overlay keeps the same **Work
+details** post through planless handoffs and reads session identity
+asynchronously. See the [12.6 upstream review](docs/upstream-2026.12.6.md).
+
+### Previous OpenClaw 2026.12.5 adaptation
 
 This release builds against the exact published SDK for `v2026.12.5`
 (`7dea2a3e6a26f18ffb892546843155b42ca26fb5`). The message tool uses native
@@ -1368,7 +1426,7 @@ existing notification behavior; mentions added only by editing those ordinary
 previews remain subject to Mattermost's edit notification semantics.
 
 Automatic tool progress is transient. Block boundaries retire tool previews
-instead of preserving them as assistant text. When a text-only waiting status
+instead of preserving them as assistant text. When an unadopted, text-only waiting status
 matches the headline of a silent progress preview in the same thread, the plugin
 finalizes that post in place and clears its transient work details. The status
 keeps the original post ID and silent notification setting. Other unadopted
@@ -1556,7 +1614,7 @@ shared Mattermost contract tests and the downstream behavior tests.
 ### Test status against the published npm SDK
 
 This repo builds and tests against the published `openclaw` npm package
-(`2026.12.5`), not the OpenClaw monorepo checkout. One category of tests
+(`2026.12.6`), not the OpenClaw monorepo checkout. One category of tests
 behaves differently from the monorepo for that reason:
 
 - Ten suites import test-only Plugin SDK subpaths (`channel-test-helpers`,

@@ -141,6 +141,7 @@ function fixture(
     agent: { session: {
       listSessionEntries: () => [],
       getSessionEntry: () => ({ sessionId: "test-session", lifecycleRevision: 1 }),
+      getSessionEntryAsync: async () => ({ sessionId: "test-session", lifecycleRevision: 1 }),
     } },
     channel: {
       commands: { shouldHandleTextCommands: () => true },
@@ -2125,6 +2126,121 @@ describe("Mattermost monitor streaming boundaries", () => {
         expect.objectContaining({ path: "/posts/post-1" }),
       ]);
       if (terminal === "status") expect(normalSend).toHaveBeenCalledOnce();
+    },
+  );
+  it.each([
+    { scenario: "existing-preview", transport: "rest" },
+    { scenario: "existing-preview", transport: "companion" },
+    { scenario: "no-preview", transport: "rest" },
+    { scenario: "no-preview", transport: "companion" },
+    { scenario: "multiple-execs", transport: "companion" },
+    { scenario: "rejected", transport: "rest" },
+    { scenario: "disabled", transport: "rest" },
+  ] as const)(
+    "keeps a planless exec waiting notice on the host-adopted progress post ($scenario, $transport)",
+    async ({ scenario, transport }) => {
+      vi.useFakeTimers();
+      const f = fixture("progress", transport);
+      f.monitor.account.config.streaming!.progress!.toolProgress = scenario !== "disabled";
+      if (scenario === "no-preview" && transport === "companion") {
+        f.monitor.core.agent.session.getSessionEntry = () => {
+          throw new Error("PostgreSQL connections must run in a worker");
+        };
+      }
+      const events = {
+        onSessionTranscriptUpdate: () => () => {},
+        onAgentEvent: () => () => {},
+      } as MattermostMonitorContext["core"]["events"];
+      f.monitor.core.events = events;
+      const bridge = createMattermostTaskCardContinuation({ events, log: vi.fn() });
+      f.monitor.taskCardContinuation = bridge;
+      type Draft = Parameters<NonNullable<ReplyDispatchRuntimeInfo["adoptProgressDraft"]>>[0];
+      let retained: Draft | undefined;
+      const adopt = vi.fn((draft: Draft) => {
+        retained = draft;
+        if (scenario === "no-preview" || scenario === "multiple-execs") {
+          draft.push({ itemId: "pending-exec", kind: "tool", name: "exec", status: "running" });
+        }
+        if (scenario === "multiple-execs") {
+          draft.push({ itemId: "second-exec", kind: "tool", name: "exec", status: "running" });
+        }
+        return scenario !== "rejected";
+      });
+      f.offerProgressDraft(adopt);
+      const text = "I’m continuing this work and will send the result when it is ready.";
+      normalSend.mockResolvedValueOnce({ channelId: "channel-1", messageId: "status" } as never);
+
+      try {
+        await f.run(async (params) => {
+          params.replyOptions?.onPreparedAgentRunStart?.({ runId: "exec-origin", transcriptStart: null });
+          if (scenario !== "no-preview") {
+            await params.replyOptions?.onItemEvent?.({
+              itemId: "first-exec", kind: "tool", name: "exec", phase: "start", status: "running",
+            });
+            await vi.advanceTimersByTimeAsync(1200);
+          }
+          if (scenario === "multiple-execs") {
+            expect(f.posts.get("post-1")?.message).toContain("Exec");
+            expect(f.posts.get("post-1")?.message).not.toContain(text);
+          }
+          params.dispatcher.sendFinalReply({ text, isStatusNotice: true });
+          await params.dispatcher.waitForIdle();
+        });
+
+        if (scenario === "rejected" || scenario === "disabled") {
+          expect(adopt).toHaveBeenCalledTimes(scenario === "rejected" ? 1 : 0);
+          expect(normalSend).toHaveBeenCalledOnce();
+          expect(f.posts.size).toBe(0);
+          return;
+        }
+        expect(adopt).toHaveBeenCalledOnce();
+        expect(normalSend).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(f.posts.get("post-1")).toMatchObject({
+          root_id: "thread-1",
+          message: expect.stringContaining("Exec"),
+          props: {
+            openclaw_mattermost: { kind: "turn_result" },
+            openclaw_work_details: { source_message: expect.stringContaining(text) },
+          },
+        });
+        expect(f.posts.get("post-1")?.message).toContain(text);
+        if (transport === "companion") {
+          expect(f.calls.some((call) => call.path.endsWith("/close") && call.body.post_id === "post-1"))
+            .toBe(true);
+        }
+        if (scenario === "multiple-execs") {
+          retained!.push({
+            itemId: "pending-exec", kind: "tool", name: "exec", phase: "end", status: "completed",
+          });
+          await vi.advanceTimersByTimeAsync(1500);
+          expect(f.posts.get("post-1")?.message).toContain("Exec: running");
+          expect(f.posts.get("post-1")?.message).toContain(text);
+        }
+
+        retained!.push({
+          itemId: "exec-successor:read", kind: "tool", name: "read", phase: "start",
+          title: "Verify Jira menu", status: "running",
+        });
+        await vi.advanceTimersByTimeAsync(1500);
+        const updated = f.posts.get("post-1");
+        expect(updated?.message).toContain(text);
+        expect(updated?.message).toContain("Verify Jira menu");
+        expect(updated?.props?.openclaw_work_details).toMatchObject({ source_message: updated?.message });
+        expect(f.calls.filter((call) => call.path.split("?")[0] === "/posts")).toHaveLength(1);
+        expect(f.calls.filter((call) => call.path.endsWith("/patch"))
+          .every((call) => call.path === "/posts/post-1/patch")).toBe(true);
+
+        retained!.retire();
+        await vi.advanceTimersByTimeAsync(1500);
+        expect(f.posts.size).toBe(0);
+        expect(f.calls.filter((call) => call.method === "DELETE")).toEqual([
+          expect.objectContaining({ path: "/posts/post-1" }),
+        ]);
+      } finally {
+        retained?.retire();
+        bridge.stop();
+      }
     },
   );
   it.each(["rest", "companion"] as const)(

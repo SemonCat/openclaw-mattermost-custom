@@ -79,7 +79,12 @@ function createMattermostQuestionInteractionHandler(
         cfg,
         questionId: selection.questionId,
         optionIndex: selection.optionIndex,
-        senderId: interaction.payload.user_id,
+        version: 2,
+        caller: {
+          channelId: "mattermost",
+          accountId: account.accountId,
+          senderId: interaction.payload.user_id,
+        },
         clientDisplayName: `Mattermost question (${account.accountId})`,
         authorize: async () => (await decide()).ok,
       });
@@ -143,6 +148,7 @@ export function registerMattermostInteractions(params: {
     botUserId,
     callbackUrl: params.interactionCallbackUrl,
     client,
+    cfg: () => pinMattermostMonitorConfig(monitor).cfg,
     rpc: createMattermostQuestionRpc(() => pinMattermostMonitorConfig(monitor).cfg),
     authorize: async (userId, post) => {
       const channelInfo = await resolveChannelInfo(post.channel_id!);

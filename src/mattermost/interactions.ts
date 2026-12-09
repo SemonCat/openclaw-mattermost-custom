@@ -475,6 +475,7 @@ export function buildButtonProps(params: {
     question_id: formButton.context.question_id,
     channel_id: params.channelId,
     ...(formButton.context.form === undefined ? {} : { form: formButton.context.form }),
+    ...(formButton.context.requester_id === undefined ? {} : { requester_id: formButton.context.requester_id }),
   } : undefined;
   // REST strips action integrations. A separate signing domain keeps the public
   // form binding verifiable without publishing a reusable callback token.

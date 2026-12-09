@@ -8,30 +8,37 @@ type CompositorParams = Parameters<typeof createChannelProgressDraftCompositor>[
 type RetainedDraft = Parameters<NonNullable<ReplyDispatchRuntimeInfo["adoptProgressDraft"]>>[0];
 type MattermostRetainedDraft = RetainedDraft & { release: () => void; readonly retired: boolean };
 
+export function renderMattermostWaitingProgress(status: string, progress: string): string {
+  return progress ? `${status}\n\n${progress}` : status;
+}
+
 export function retainMattermostProgressDraft(params: {
   client: MattermostClient;
   channelId: string;
   rootId?: string;
   postId: string;
   text: string;
+  waitingStatus?: string;
   silent?: boolean;
   snapshot: NonNullable<CompositorParams["initialSnapshot"]>;
   entry: CompositorParams["entry"];
   seed: string;
   maxChars: number;
   abortSignal?: AbortSignal;
-  assertCurrent: () => void;
+  assertCurrent: () => Promise<void> | void;
   onRetired?: () => void;
   ownsChildActivity?: (itemId?: string) => boolean;
   log: (message: string) => void;
 }): MattermostRetainedDraft {
   let retired = false;
   const abort = new AbortController();
+  const waitingStatus = params.waitingStatus;
   const stream = createMattermostDraftStream({
     client: {
       ...params.client,
-      request: (path, init) => {
-        params.assertCurrent();
+      request: async (path, init) => {
+        abort.signal.throwIfAborted();
+        await params.assertCurrent();
         abort.signal.throwIfAborted();
         return params.client.request(path, { ...init, signal: abort.signal });
       },
@@ -41,6 +48,7 @@ export function retainMattermostProgressDraft(params: {
     initialPost: { id: params.postId, message: params.text, silent: params.silent },
     silentProgress: true,
     workDetails: true,
+    renderText: waitingStatus ? (text) => renderMattermostWaitingProgress(waitingStatus, text) : undefined,
     maxChars: params.maxChars,
     throttleMs: 1200,
     warn: params.log,
@@ -57,7 +65,8 @@ export function retainMattermostProgressDraft(params: {
     initialSnapshot: params.snapshot,
     update: async (text, options) => {
       if (retired) return false;
-      params.assertCurrent();
+      await params.assertCurrent();
+      if (retired) return false;
       stream.update(text);
       if (options.flush) await stream.flush();
       return true;
@@ -89,7 +98,8 @@ export function retainMattermostProgressDraft(params: {
       if (item.kind === "subagent" && params.ownsChildActivity?.(item.itemId)) return;
       tail = tail.then(async () => {
         if (retired) return;
-        params.assertCurrent();
+        await params.assertCurrent();
+        if (retired) return;
         if (!started) {
           started = true;
           await compositor.start();

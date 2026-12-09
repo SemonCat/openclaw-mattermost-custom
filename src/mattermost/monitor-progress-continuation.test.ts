@@ -13,7 +13,7 @@ function fixture(
   const client: MattermostClient = { baseUrl: "https://mattermost.example.com",
     apiBaseUrl: "https://mattermost.example.com/api/v4", token: "test-token", request, fetchImpl: vi.fn() };
   const abort = new AbortController();
-  const assertCurrent = vi.fn();
+  const assertCurrent = vi.fn<() => void | Promise<void>>();
   const draft = retainMattermostProgressDraft({
     client, channelId: "channel", rootId: "thread", postId: "retained-preview", text: "Working",
     snapshot: { lines: [] }, entry: { streaming: { mode: "progress", progress: { toolProgress: true } } },
@@ -111,6 +111,22 @@ describe("host-owned Mattermost continuation draft", () => {
     expect(f.request.mock.calls.map(([path, init]) => [path, init?.method])).toEqual([
       ["/posts/retained-preview", undefined],
       ["/posts/retained-preview/patch", "PUT"], ["/posts/retained-preview", "DELETE"],
+    ]);
+  });
+
+  it("does not edit after retirement while a session read is pending", async () => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const read = Promise.withResolvers<void>();
+    f.assertCurrent.mockImplementationOnce(() => read.promise);
+    f.draft.push({ itemId: "requester:tool", kind: "tool", name: "exec", status: "running" });
+    await drain();
+    expect(f.assertCurrent).toHaveBeenCalledOnce();
+    f.abort.abort();
+    read.resolve();
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(f.request.mock.calls.map(([path, init]) => [path, init?.method])).toEqual([
+      ["/posts/retained-preview", "DELETE"],
     ]);
   });
 });

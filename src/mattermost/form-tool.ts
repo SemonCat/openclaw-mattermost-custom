@@ -34,8 +34,9 @@ export function createMattermostFormTool(
 ): AnyAgentTool | null {
   const channelId = (context.nativeChannelId ?? context.deliveryContext?.to?.match(/^channel:(.+)$/i)?.[1])
     ?.replace(/^channel:/i, "").trim();
+  const requesterId = context.requesterSenderId?.trim();
   if (context.messageChannel !== "mattermost" || !channelId ||
-    !context.sessionKey || !context.requesterSenderId) return null;
+    !context.sessionKey || !requesterId) return null;
   const cfg = () => context.getRuntimeConfig?.() ?? context.runtimeConfig ?? context.config ?? api.config;
   const rpc = deps.rpc ?? createMattermostQuestionRpc(cfg);
   return {
@@ -110,7 +111,7 @@ export function createMattermostFormTool(
         await deps.send(`channel:${channelId}`, form.title, {
           cfg: cfg(), accountId: account.accountId,
           replyToId: context.deliveryContext?.threadId == null ? undefined : String(context.deliveryContext.threadId),
-          buttons: [[buildMattermostQuestionFormButton(id, form)]], questionId: id,
+          buttons: [[buildMattermostQuestionFormButton(id, { form, requesterId })]], questionId: id,
           assertDirectAdapterHandoff: assertCurrent,
         });
         while (Date.now() < Math.min(deadline, created.expiresAtMs)) {

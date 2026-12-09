@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(), rpc: vi.fn(), finalize: vi.fn(),
+  runtime: { resolveAnswers: undefined as undefined | ReturnType<typeof vi.fn> },
 }));
 vi.mock("./client.js", async (original) => ({
   ...await original<typeof import("./client.js")>(),
@@ -15,6 +16,7 @@ vi.mock("openclaw/plugin-sdk/question-gateway-runtime", async (original) => {
   const actual = await original<typeof import("openclaw/plugin-sdk/question-gateway-runtime")>();
   return { ...actual, questionGatewayRuntime: {
     ...actual.questionGatewayRuntime, registerChannelDelivery: mocks.finalize,
+    get resolveAnswers() { return mocks.runtime.resolveAnswers; },
   } };
 });
 
@@ -43,6 +45,7 @@ const question = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.runtime.resolveAnswers = vi.fn();
   observeMattermostServerVersion(cfg.channels.mattermost.baseUrl, "12.0.0");
   mocks.rpc.mockResolvedValue({ question });
   mocks.request.mockImplementation(async (path, init) => {
@@ -124,5 +127,16 @@ describe("Mattermost question forms delivery seams", () => {
     });
     expect(mocks.rpc).toHaveBeenCalledTimes(1);
     expect(mocks.request.mock.calls.filter(([path]) => path === "/posts")).toHaveLength(3);
+  });
+
+  it("keeps the original prompt when the hosted multi-answer resolver is absent", async () => {
+    mocks.runtime.resolveAnswers = undefined;
+    await sendMessageMattermost("channel:cccccccccccccccccccccccccc", "Use the original question link.", {
+      cfg, questionId: id,
+    });
+    const body = JSON.parse(mocks.request.mock.calls.find(([path]) => path === "/posts")![1].body);
+    expect(body.message).toBe("Use the original question link.");
+    expect(body.props?.openclaw_question_form).toBeUndefined();
+    expect(mocks.rpc).not.toHaveBeenCalled();
   });
 });

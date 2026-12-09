@@ -20,6 +20,7 @@ import { MATTERMOST_LEGACY_TEXT_LIMIT } from "./text-limits.js";
 
 const channelId = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
 const rootId = "rrrrrrrrrrrrrrrrrrrrrrrrrr";
+const quotedPostId = "qqqqqqqqqqqqqqqqqqqqqqqqqq";
 const fileId = (n: number) => String(n).padStart(26, "f");
 
 type FixtureOptions = {
@@ -30,6 +31,7 @@ type FixtureOptions = {
   byteLimit?: number;
   textLimit?: number;
   chunkMode?: "length" | "newline";
+  quotedPost?: Record<string, unknown>;
   afterUpload?: (count: number) => void;
   afterPost?: (count: number) => void;
 };
@@ -57,7 +59,10 @@ async function fixture(
       requests.push({ path: request.url!, method: request.method!, body });
       let result: unknown;
       let status = 201;
-      if (request.url === "/api/v4/files") {
+      if (request.url === `/api/v4/posts/${quotedPostId}` && request.method === "GET") {
+        status = 200;
+        result = { id: quotedPostId, channel_id: channelId, root_id: rootId, ...options.quotedPost };
+      } else if (request.url === "/api/v4/files") {
         uploads++;
         status = uploads === options.uploadFailure ? 500 : 201;
         result = { file_infos: [{ id: fileId(uploads) }] };
@@ -129,6 +134,69 @@ async function prepareAndSend(f: Parameters<Parameters<typeof fixture>[1]>[0], e
     deliveryQueueId: "grouped-intent", deliveryPartIndex: 0, deliveryPartCount: 1,
   });
 }
+
+describe("Mattermost exact-post quotes", () => {
+  const target = `channel:${channelId}`;
+
+  async function prepareQuote(
+    f: Parameters<Parameters<typeof fixture>[1]>[0],
+    to = target,
+    threadId = rootId,
+  ) {
+    return await mattermostPlugin.actions!.prepareSendPayload!({
+      ctx: {
+        cfg: f.cfg, channel: "mattermost", action: "send",
+        accountId: "default", requesterAccountId: "default",
+        params: { quotePostId: quotedPostId },
+        toolContext: {
+          currentChannelProvider: "mattermost", currentChannelId: target, currentThreadTs: rootId,
+        },
+      },
+      to, threadId, payload: { text: "I will follow up." },
+    });
+  }
+
+  it("links the particular reply, quotes it as inert text, and posts under the original root", async () => {
+    await fixture({ count: 0, quotedPost: {
+      message: "Can @channel check `[this]`? " + "x".repeat(300) + " END_MARKER",
+    } }, async (f) => {
+      const payload = await prepareQuote(f);
+      const result = await mattermostPlugin.outbound!.sendPayload!({
+        cfg: f.cfg, to: target, threadId: rootId, text: payload!.text!, payload: payload!,
+      });
+      expect(f.requests.map(({ method, path }) => `${method} ${path}`)).toEqual([
+        `GET /api/v4/posts/${quotedPostId}`, "POST /api/v4/posts",
+      ]);
+      const post = JSON.parse(f.requests[1]!.body);
+      expect(post.root_id).toBe(rootId);
+      expect(post.message).toContain("> ``Can ＠channel check `[this]`? ");
+      expect(post.message).toContain(`/_redirect/pl/${quotedPostId}`);
+      expect(post.message).toContain("\n\nI will follow up.");
+      expect(post.message).not.toContain("@channel");
+      expect(post.message).not.toContain("END_MARKER");
+      expect(listMessageReceiptPlatformIds(result.receipt)).toEqual(["post-1"]);
+    });
+  });
+
+  it.each([
+    ["foreign channel", { channel_id: "b".repeat(26) }],
+    ["other thread", { root_id: "z".repeat(26) }],
+    ["deleted post", { delete_at: 1 }],
+  ])("does not prepare a quote from a %s", async (_label, quotedPost) => {
+    await fixture({ count: 0, quotedPost }, async (f) => {
+      await expect(prepareQuote(f)).rejects.toThrow("quote source");
+      expect(f.requests.map(({ method }) => method)).toEqual(["GET"]);
+    });
+  });
+
+  it("rejects a different destination before reading the post", async () => {
+    await fixture({ count: 0 }, async (f) => {
+      await expect(prepareQuote(f, `channel:${"b".repeat(26)}`)).rejects.toThrow("current Mattermost");
+      await expect(prepareQuote(f, target, "z".repeat(26))).rejects.toThrow("current Mattermost");
+      expect(f.requests).toEqual([]);
+    });
+  });
+});
 
 describe("one-post Mattermost attachment collections", () => {
   it("keeps a Markdown link intact across the default file caption limit", async () => {

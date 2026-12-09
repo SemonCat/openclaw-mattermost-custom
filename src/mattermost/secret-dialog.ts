@@ -26,11 +26,13 @@ type ResolveSecretQuestion = (params: {
   cfg: OpenClawConfig;
   questionId: string;
   secretValue: string;
-  senderId?: string | null;
+  version: 2;
+  caller: { channelId: "mattermost"; accountId: string; senderId: string };
   clientDisplayName?: string;
 }) => Promise<
   | { status: "answered"; questionId: string }
   | { status: "already-terminal"; reason: "already-terminal" | "not-found" }
+  | { status: "denied" }
 >;
 
 type SecretCapableQuestionRuntime = typeof questionGatewayRuntime & {
@@ -59,6 +61,9 @@ export type MattermostSecretPromptButton = {
 export function buildMattermostSecretPromptButton(
   payload: Pick<ReplyPayload, "text" | "channelData">,
 ): MattermostSecretPromptButton | null {
+  if (typeof (questionGatewayRuntime as SecretCapableQuestionRuntime).resolveSecret !== "function") {
+    return null;
+  }
   const questionId = questionGatewayRuntime.readAskUserQuestionId(payload as ReplyPayload);
   if (!questionId || !QUESTION_ID_RE.test(questionId) || !SECRET_PROMPT_RE.test(payload.text ?? "")) {
     return null;
@@ -284,13 +289,21 @@ export function createMattermostSecretDialogController(params: {
         };
       }
       try {
-        await resolveSecretQuestion({
+        const result = await resolveSecretQuestion({
           cfg: params.cfg(),
           questionId: state.questionId,
           secretValue: secret,
-          senderId: `mattermost:${payload.user_id}`,
+          version: 2,
+          caller: {
+            channelId: "mattermost",
+            accountId: params.accountId,
+            senderId: payload.user_id,
+          },
           clientDisplayName: `Mattermost credential (${payload.user_id})`,
         });
+        if (result.status === "denied") {
+          return { statusCode: 403, body: { error: "Credential submission is not authorized" } };
+        }
         return { statusCode: 200, body: {} };
       } catch {
         // The exception may originate after the value crossed the RPC boundary.

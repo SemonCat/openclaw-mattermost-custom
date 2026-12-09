@@ -363,6 +363,112 @@ describe("mattermost websocket monitor", () => {
     expect(patches).toContainEqual(expect.objectContaining({ lifecycle: "recovering" }));
   });
 
+  it("requests retained events after the last handled server sequence on reconnect", async () => {
+    const initial = new FakeWebSocket();
+    const resumed = new FakeWebSocket();
+    const urls: URL[] = [];
+    const append = Promise.withResolvers<void>();
+    const onPosted = vi.fn(async () => {}).mockImplementationOnce(() => append.promise);
+    let clientSeq = 0;
+    const connectOnce = createMattermostConnectOnce({
+      wsUrl: "wss://example.invalid/api/v4/websocket",
+      botToken: "token",
+      runtime: testRuntime(),
+      nextSeq: () => ++clientSeq,
+      onPosted,
+      webSocketFactory: (url) => {
+        urls.push(new URL(url));
+        return urls.length === 1 ? initial : resumed;
+      },
+    });
+    const frame = (payload: object) => Buffer.from(JSON.stringify(payload));
+    const first = connectOnce();
+    initial.emitOpen();
+    initial.emitMessage(frame({ event: "hello", seq: 0, data: { connection_id: "original" } }));
+    initial.emitMessage(authOkFrame(1));
+    initial.emitMessage(frame({ event: "posted", seq: 1, data: { post: '{"id":"before"}' } }));
+    await vi.waitFor(() => expect(onPosted).toHaveBeenCalledOnce());
+    const closed = vi.fn();
+    void first.then(closed);
+    initial.emitClose(1006);
+    await Promise.resolve();
+    append.resolve();
+    expect(closed).not.toHaveBeenCalled();
+    await first;
+
+    const second = connectOnce();
+    resumed.emitOpen();
+    // The fixture only replays a post if asked for the original stream.
+    const query = urls[1]?.searchParams;
+    if (query?.get("connection_id") === "original" && query.get("sequence_number") === "2") {
+      resumed.emitMessage(frame({ event: "posted", seq: 2, data: { post: '{"id":"missed"}' } }));
+    }
+    resumed.emitMessage(authOkFrame(3));
+    resumed.emitClose(1000);
+    await second;
+
+    expect(onPosted.mock.calls).toHaveLength(2);
+    expect(onPosted).toHaveBeenLastCalledWith(expect.stringContaining("missed"));
+  });
+
+  it("logs replay loss and adopts a replacement server stream after a sequence gap", async () => {
+    const initial = new FakeWebSocket();
+    const reset = new FakeWebSocket();
+    const resumed = new FakeWebSocket();
+    const sockets = [initial, reset, resumed];
+    const runtime = testRuntime();
+    const urls: URL[] = [];
+    const onPosted = vi.fn(async () => {});
+    let clientSeq = 0;
+    const connectOnce = createMattermostConnectOnce({
+      wsUrl: "wss://example.invalid/api/v4/websocket",
+      botToken: "token",
+      runtime,
+      nextSeq: () => ++clientSeq,
+      onPosted,
+      webSocketFactory: (url) => {
+        urls.push(new URL(url));
+        return expectDefined(sockets[urls.length - 1], "Mattermost socket");
+      },
+    });
+    const hello = (id: string) =>
+      Buffer.from(JSON.stringify({ event: "hello", seq: 0, data: { connection_id: id } }));
+    const first = connectOnce();
+    initial.emitOpen();
+    initial.emitMessage(hello("old"));
+    initial.emitMessage(authOkFrame(1));
+    initial.emitMessage(Buffer.from('{"event":"posted","seq":2}'));
+    await vi.waitFor(() => expect(initial.terminateCalls).toBe(1));
+    initial.emitClose(1006);
+    await first;
+    expect(onPosted).not.toHaveBeenCalled();
+    expect(runtime.error).toHaveBeenCalledWith(expect.stringContaining("expected 1, received 2"));
+
+    const second = connectOnce();
+    reset.emitOpen();
+    expect(urls[1]?.searchParams.get("sequence_number")).toBe("1");
+    reset.emitMessage(hello("replacement"));
+    reset.emitMessage(authOkFrame(2));
+    // This event's unrelated data shape must not hide its cursor position.
+    reset.emitMessage(Buffer.from('{"event":"custom_event","seq":1,"data":{"channel_id":3}}'));
+    reset.emitMessage(Buffer.from('{"event":"posted","seq":2}'));
+    reset.emitClose(1000);
+    await second;
+    expect(onPosted).toHaveBeenCalledOnce();
+    expect(runtime.error).toHaveBeenCalledWith(
+      "mattermost websocket replay unavailable; server started a new event stream",
+    );
+
+    const third = connectOnce();
+    resumed.emitOpen();
+    expect(Object.fromEntries(urls[2]?.searchParams ?? [])).toEqual({
+      connection_id: "replacement", sequence_number: "3",
+    });
+    resumed.emitMessage(authOkFrame(5));
+    resumed.emitClose(1000);
+    await third;
+  });
+
   it("publishes ready only after the authentication challenge is acknowledged", async () => {
     const socket = new FakeWebSocket();
     const patches: Array<Record<string, unknown>> = [];

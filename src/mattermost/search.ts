@@ -3,7 +3,11 @@ import { sanitizeAssistantVisibleText } from "openclaw/plugin-sdk/text-chunking"
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { resolveMattermostAccount } from "./accounts.js";
 import { createMattermostClient, fetchMattermostChannel, normalizeMattermostSearchQuery, searchMattermostChannelPosts, type MattermostFetch } from "./client.js";
-import { authorizeMattermostReadTarget, type ReadContext } from "./read.js";
+import {
+  authorizeMattermostReadTarget,
+  resolveMattermostPostAuthorNames,
+  type ReadContext,
+} from "./read.js";
 import type { OpenClawConfig } from "./runtime-api.js";
 import type { MattermostConfig } from "../types.js";
 
@@ -36,7 +40,7 @@ export async function searchMattermostMessages(params: {
   const matches = source.messages.filter(post => !post.delete_at && (!params.senderId || post.user_id === params.senderId));
   let chars = 0;
   let textTruncated = false;
-  const messages = matches.slice(0, limit).flatMap(post => {
+  const snippets = matches.slice(0, limit).flatMap(post => {
     const safe = sanitizeAssistantVisibleText(post.message ?? "");
     const remaining = 12_000 - chars;
     if (remaining <= 0) { textTruncated = true; return []; }
@@ -48,6 +52,14 @@ export async function searchMattermostMessages(params: {
       permalink: `${client.baseUrl}/_redirect/pl/${encodeURIComponent(post.id)}`,
       ...(post.create_at === undefined || post.create_at === null ? {} : { timestamp: post.create_at }),
     }];
+  });
+  const names = await resolveMattermostPostAuthorNames(
+    client,
+    snippets.flatMap((post) => post.senderId ? [post.senderId] : []),
+  );
+  const messages = snippets.map((post) => {
+    const senderName = post.senderId ? names.get(post.senderId) : undefined;
+    return senderName ? { ...post, senderName } : post;
   });
   return {
     messages, sourceCount: source.sourceCount, orderedCount: source.orderedCount,

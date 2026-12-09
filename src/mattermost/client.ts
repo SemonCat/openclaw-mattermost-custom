@@ -532,6 +532,7 @@ export async function fetchMattermostUser(
 export async function fetchMattermostUsersByIds(
   client: MattermostClient,
   userIds: string[],
+  timeoutMs?: number,
 ): Promise<MattermostUser[]> {
   if (userIds.length === 0) {
     return [];
@@ -539,6 +540,7 @@ export async function fetchMattermostUsersByIds(
   const response = await client.request<unknown>("/users/ids", {
     method: "POST",
     body: JSON.stringify(userIds),
+    timeoutMs,
   });
   const parsed = z.array(MattermostUserSchema).safeParse(response);
   if (!parsed.success) {

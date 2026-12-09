@@ -8,11 +8,12 @@ const mocks = vi.hoisted(() => ({
   createProcessor: vi.fn(),
   registerRoute: vi.fn(() => () => {}),
   resolveOption: vi.fn(),
+  resolveAnswers: vi.fn(),
   questionRpc: vi.fn(),
 }));
 
 vi.mock("openclaw/plugin-sdk/question-gateway-runtime", () => ({
-  questionGatewayRuntime: { resolveOption: mocks.resolveOption },
+  questionGatewayRuntime: { resolveOption: mocks.resolveOption, resolveAnswers: mocks.resolveAnswers },
 }));
 vi.mock("./question-rpc.js", () => ({
   createMattermostQuestionRpc: () => mocks.questionRpc,
@@ -119,6 +120,7 @@ describe("Mattermost question interactions", () => {
     mocks.createHandler.mockImplementation(() => async () => {});
     mocks.createProcessor.mockImplementation(() => vi.fn());
     mocks.resolveOption.mockResolvedValue({ status: "answered" });
+    mocks.resolveAnswers.mockResolvedValue({ status: "answered" });
     mocks.authorize.mockResolvedValue({ ok: true, roomLabel: "#town-square" });
   });
 
@@ -132,7 +134,8 @@ describe("Mattermost question interactions", () => {
       expect.objectContaining({
         questionId: QUESTION_ID,
         optionIndex: 1,
-        senderId: "user-1",
+        version: 2,
+        caller: { channelId: "mattermost", accountId: "main", senderId: "user-1" },
       }),
     );
     expect(response).toEqual({
@@ -142,6 +145,16 @@ describe("Mattermost question interactions", () => {
       },
       ephemeral_text: "Answer submitted.",
     });
+  });
+
+  it("keeps the question control available when the host denies answer ownership", async () => {
+    mocks.resolveOption.mockResolvedValueOnce({ status: "denied" });
+    const handler = captureOptions().handleInteraction!;
+
+    expect(await handler(questionInteraction(questionContext))).toEqual({
+      ephemeral_text: "OpenClaw ignored this action for #town-square.",
+    });
+    expect(mocks.resolveOption).toHaveBeenCalledOnce();
   });
 
   it("routes native forms through immediate and submission handlers without a second turn", async () => {
@@ -166,7 +179,7 @@ describe("Mattermost question interactions", () => {
     };
     mocks.questionRpc.mockImplementation(async (method) => {
       if (method === "question.get") return { question };
-      question.status = "answered"; return { status: "answered" };
+      throw new Error("Unexpected RPC method");
     });
     let opened: any;
     const request = vi.fn(async (path, init) => {
@@ -194,9 +207,12 @@ describe("Mattermost question interactions", () => {
       state: opened.dialog.state, user_id: "user-1", channel_id: "chan-1",
       submission: { q0: ["v0", "v1"] },
     })).toEqual({ statusCode: 200, body: {} });
-    expect(mocks.questionRpc).toHaveBeenCalledWith("question.resolve", {
-      id: QUESTION_ID, answers: { answers: { features: ["A", "B"] } }, resolvedBy: "mattermost:user-1",
-    });
+    expect(mocks.resolveAnswers).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      cfg: formCfg, questionId: QUESTION_ID, answers: { features: ["A", "B"] }, version: 2,
+      caller: { channelId: "mattermost", accountId: "main", senderId: "user-1" },
+      authorize: expect.any(Function),
+    }));
+    expect(mocks.questionRpc.mock.calls.every(([method]) => method !== "question.resolve")).toBe(true);
     expect(mocks.resolveOption).not.toHaveBeenCalled();
     expect(dispatch).not.toHaveBeenCalled();
   });

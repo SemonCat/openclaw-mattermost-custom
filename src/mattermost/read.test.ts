@@ -46,6 +46,36 @@ function delegatedContext(currentChannelId = "channel:CURRENT") {
 }
 
 describe("readMattermostMessages", () => {
+  it.each([200, 503])("adds names to authorized history, retaining IDs when profile lookup returns %i", async (status) => {
+    const author = "a".repeat(26);
+    const receivedIds: unknown[] = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = requestUrl(input);
+      if (url.endsWith("/users/ids")) {
+        receivedIds.push(JSON.parse(String(init?.body)));
+        return jsonResponse([{ id: author, username: "ada", email: "not returned" }], status);
+      }
+      expect(url).toContain("/channels/CURRENT/posts?");
+      const post = { channel_id: "CURRENT", user_id: author };
+      return jsonResponse({
+        order: ["new", "old"],
+        posts: { new: { ...post, id: "new" }, old: { ...post, id: "old" } },
+      });
+    };
+
+    const result = await readMattermostMessages({
+      cfg: createMattermostTestConfig("read-author"),
+      channelId: "CURRENT",
+      context: delegatedContext(),
+      fetchImpl,
+    });
+
+    expect(receivedIds).toEqual([[author]]);
+    expect(result.messages).toEqual(["new", "old"].map((id) => ({
+      id, channel_id: "CURRENT", user_id: author, ...(status === 200 ? { senderName: "ada" } : {}),
+    })));
+  });
+
   it("reads the exact current conversation without a metadata round trip", async () => {
     const fetchImpl = createReadFetch();
 

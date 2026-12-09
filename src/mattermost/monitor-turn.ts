@@ -65,7 +65,10 @@ import { deliverMattermostReplyPayload, joinMattermostVisibleContent } from "./r
 import type { HistoryEntry, ReplyPayload } from "./runtime-api.js";
 import { createChannelMessageReplyPipeline } from "./runtime-api.js";
 import { sendMessageMattermost } from "./send.js";
-import { retainMattermostProgressDraft } from "./monitor-progress-continuation.js";
+import {
+  renderMattermostWaitingProgress,
+  retainMattermostProgressDraft,
+} from "./monitor-progress-continuation.js";
 import { withMattermostSessionAdmissionRetry } from "./session-admission-retry.js";
 import { recordMattermostThreadParticipation } from "./thread-participation.js";
 import {
@@ -635,43 +638,76 @@ export async function dispatchMattermostInboundTurn(
       if (taskCardBarrier) {
         await taskCardBarrier;
       }
+      // Both a same-thread send and an in-place delivery establish participation.
+      let threadParticipationRecorded = false;
+      const markThreadParticipation = async () => {
+        if (!threadParticipationRecorded && kind !== "direct" && effectiveReplyToId) {
+          threadParticipationRecorded = true;
+          await recordMattermostThreadParticipation(
+            account.accountId,
+            channelId,
+            effectiveReplyToId,
+            { agentId: route.agentId },
+          );
+        }
+      };
+      const waitingStatus = payloadEntry.isStatusNotice === true && draftToolProgressEnabled &&
+        canFinalizeMattermostPreviewInPlace({
+          kind, previewRootId: effectiveReplyToId, threadRootId: effectiveReplyToId,
+          replyToId: payloadEntry.replyToId,
+        })
+        ? payloadEntry.text?.trim()
+        : undefined;
       if (
         !progressDraftAdopted && draftPreviewEnabled && account.streamingMode === "progress" &&
         info.kind === "final" && info.adoptProgressDraft && monitor.taskCardContinuation &&
-        initialRunId && continuationSessionId && taskProgressCard.postId() &&
+        initialRunId && (payloadEntry.isStatusNotice ? waitingStatus :
+          continuationSessionId && taskProgressCard.postId()) &&
         !payloadEntry.isError && !payloadEntry.isCommentary && !payloadEntry.isReasoning &&
         !payloadEntry.mediaUrl && !payloadEntry.mediaUrls?.length &&
         payloadEntry.interactive === undefined && payloadEntry.presentation === undefined &&
         payloadEntry.channelData === undefined && !previewLifecycle.previewFinalized
       ) {
+        const readProgressSession = () =>
+          core.agent.session.getSessionEntryAsync({
+            agentId: route.agentId, sessionKey: thread.sessionKey,
+          });
+        const sessionId = continuationSessionId ?? initialRunSessionId ??
+          (await readProgressSession())?.sessionId;
         const snapshot = progressDraft.getSnapshot();
         const text = progressDraft.getText().trimEnd();
-        if (text && (progressDraft.hasStatusHeadline || progressDraft.hasPlanProgress || snapshot.lines.length)) {
-          const assertCurrent = () => {
+        if (sessionId && (waitingStatus ||
+            text && (progressDraft.hasStatusHeadline || progressDraft.hasPlanProgress || snapshot.lines.length))) {
+          const waitingText = waitingStatus ? renderMattermostWaitingProgress(waitingStatus, text) : text;
+          const assertCurrent = async () => {
             monitor.abortSignal?.throwIfAborted();
-            if (core.agent.session.getSessionEntry({ sessionKey: thread.sessionKey })?.sessionId !== continuationSessionId) {
+            const current = await readProgressSession();
+            monitor.abortSignal?.throwIfAborted();
+            if (current?.sessionId !== sessionId) {
               throw new Error("Mattermost progress session changed");
             }
           };
-          assertCurrent();
+          await assertCurrent();
           // Freeze and confirm the old producer before giving its identity to a new owner.
           progressDraft.markFinalReplyStarted();
+          if (waitingStatus) draftStream.update(waitingText);
           await draftStream.stop();
           const postId = draftStream.postId();
           if (postId) {
             const confirmed = await fetchMattermostPost(client, postId)
               .then((post) => restoreMattermostTaskMessage(post, botUserId)).catch((error: unknown) => {
-              assertCurrent();
               monitor.logVerboseMessage(`mattermost progress adoption confirmation failed: ${String(error)}`);
               return undefined;
             });
-            assertCurrent();
+            await assertCurrent();
             if (confirmed && confirmed.id === postId && confirmed.channel_id === channelId &&
                 (confirmed.root_id || undefined) === effectiveReplyToId &&
-                confirmed.user_id === botUserId && confirmed.message === text) {
+                confirmed.user_id === botUserId && confirmed.message === waitingText &&
+                (!waitingStatus || confirmed.props?.silent_notification === true)) {
               let releaseRetained: (() => void) | undefined;
               const retained = retainMattermostProgressDraft({
-                client, channelId, rootId: effectiveReplyToId, postId, text, snapshot,
+                client, channelId, rootId: effectiveReplyToId, postId, text: waitingText,
+                waitingStatus, snapshot,
                 silent: confirmed.props?.silent_notification === true,
                 entry: account.config, seed: `${account.accountId}:${channelId}`, maxChars: textLimit,
                 abortSignal: monitor.abortSignal, assertCurrent, log: monitor.logVerboseMessage,
@@ -683,19 +719,26 @@ export async function dispatchMattermostInboundTurn(
                 taskProgressCard.suppressChildToolProgress();
                 previewLifecycle.retainPreview();
                 if (!retained.retired) releaseRetained = monitor.taskCardContinuation.retainProgressDraft({
-                  agentId: route.agentId, sessionId: continuationSessionId,
+                  agentId: route.agentId, sessionId,
                   sessionKey: thread.sessionKey, draft: retained,
                 });
                 // Preserve buffered native input when attaching host custody.
                 // A fenced owner needs fresh registration, with no old correlation.
-                if (!continuationOwner?.adoptDraft(retained)) {
+                if (taskProgressCard.postId() && !continuationOwner?.adoptDraft(retained)) {
                   continuationOwner = monitor.taskCardContinuation.register({
-                    agentId: route.agentId, sessionId: continuationSessionId,
+                    agentId: route.agentId, sessionId,
                     sessionKey: thread.sessionKey, initialRunId, card: taskProgressCard,
                     adoptedDraft: retained,
                   });
                 }
                 anyReplyDelivered = true;
+                if (waitingStatus) {
+                  try {
+                    await markThreadParticipation();
+                  } catch (error: unknown) {
+                    throw createChannelPartialDeliveryError(error, { visibleReplySent: true });
+                  }
+                }
                 return { visibleReplySent: true };
               }
               // Rejection leaves the original draft to ordinary final delivery/cleanup.
@@ -714,19 +757,6 @@ export async function dispatchMattermostInboundTurn(
           if (typeof finalText === "string") await draftStream.promoteFinalParts(finalText);
         }
       }
-      // A visible same-thread final can be a send or an in-place draft edit; either path records participation.
-      let threadParticipationRecorded = false;
-      const markThreadParticipation = async () => {
-        if (!threadParticipationRecorded && kind !== "direct" && effectiveReplyToId) {
-          threadParticipationRecorded = true;
-          await recordMattermostThreadParticipation(
-            account.accountId,
-            channelId,
-            effectiveReplyToId,
-            { agentId: route.agentId },
-          );
-        }
-      };
       if (
         draftPreviewEnabled && !previewLifecycle.finalStarted &&
         info.kind === "block" && payloadEntry.textMode === "delta" &&

@@ -11,6 +11,14 @@ import { formQuestions, MattermostFormSchema } from "./form-schema.js";
 import { observeMattermostServerVersion } from "./text-limits.js";
 import type { MattermostClient, MattermostPost } from "./client.js";
 
+const mocks = vi.hoisted(() => ({
+  resolveAnswers: vi.fn(),
+  runtime: {} as { resolveAnswers?: ReturnType<typeof vi.fn> },
+}));
+vi.mock("openclaw/plugin-sdk/question-gateway-runtime", () => ({
+  questionGatewayRuntime: mocks.runtime,
+}));
+
 const id = "ask_0123456789abcdef0123456789abcdef";
 const form = MattermostFormSchema.parse({
   title: "Access", fields: [{
@@ -29,7 +37,7 @@ function fixture(format: "legacy" | "blocks" = "legacy", custom = true, includeW
       multiSelect: true, isOther: true,
     }],
   };
-  const primary = buildMattermostQuestionFormButton(id, custom ? form : undefined);
+  const primary = buildMattermostQuestionFormButton(id, custom ? { form, requesterId: "user" } : undefined);
   const buttons = includeWebControl ? [primary, {
     ...primary, id: "ocquestionformweb", text: "Web form", style: "default" as const,
     context: { ...primary.context, layout: "native" },
@@ -61,10 +69,10 @@ function fixture(format: "legacy" | "blocks" = "legacy", custom = true, includeW
   const log = vi.fn();
   const create = () => createMattermostQuestionDialogController({
     accountId: "acct", botUserId: "bot", callbackUrl: "https://gateway/callback",
-    client, rpc, authorize, log,
+    client, cfg: () => ({}), rpc, authorize, log,
   });
-  const open = (layout: "native" | "compatible" = "native") => create().handleInteraction({
-    payload: { user_id: "user", channel_id: "room", post_id: "post", trigger_id: "trigger" },
+  const open = (layout: "native" | "compatible" = "native", userId = "user") => create().handleInteraction({
+    payload: { user_id: userId, channel_id: "room", post_id: "post", trigger_id: "trigger" },
     context: { oc_question_form: 1, question_id: id, ...(layout === "native" ? { layout } : {}) },
   });
   const submission = (): MattermostDialogSubmissionPayload => ({
@@ -76,6 +84,8 @@ function fixture(format: "legacy" | "blocks" = "legacy", custom = true, includeW
 }
 
 beforeEach(() => {
+  mocks.resolveAnswers.mockReset().mockResolvedValue({ status: "answered" });
+  mocks.runtime.resolveAnswers = mocks.resolveAnswers;
   setInteractionSecret("acct", "token");
   observeMattermostServerVersion("https://forms.test", "12.0.0");
 });
@@ -144,7 +154,7 @@ describe("Mattermost native question dialogs", () => {
     },
   );
 
-  it.each(["missing", "signature", "channel", "question", "form", "visible-control"] as const)(
+  it.each(["missing", "signature", "channel", "question", "form", "requester", "visible-control"] as const)(
     "rejects a changed public form binding: %s",
     async (change) => {
       const f = fixture("blocks");
@@ -154,6 +164,7 @@ describe("Mattermost native question dialogs", () => {
       if (change === "channel") control.channel_id = "foreign";
       if (change === "question") control.question_id = "ask_ffffffffffffffffffffffffffffffff";
       if (change === "form") control.form = { ...form, title: "Changed" };
+      if (change === "requester") control.requester_id = "other";
       if (change === "visible-control") delete f.post.props!.mm_blocks;
       expect(await f.open()).toHaveProperty("ephemeral_text");
       expect(f.request).not.toHaveBeenCalledWith("/actions/dialogs/open", expect.anything());
@@ -193,9 +204,43 @@ describe("Mattermost native question dialogs", () => {
     await f.open();
     expect(f.getOpened().dialog.elements.map((e: any) => e.type)).toEqual(["checkbox_group", "textarea"]);
     await f.create().handleSubmission(f.submission());
-    expect(f.rpc).toHaveBeenCalledWith("question.resolve", expect.objectContaining({
-      answers: { answers: { features: ["search", "files", "Reports"] } },
+    expect(mocks.resolveAnswers).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      questionId: id, version: 2, answers: { features: ["search", "files", "Reports"] },
+      caller: { channelId: "mattermost", accountId: "acct", senderId: "user" },
+      authorize: expect.any(Function),
     }));
+    expect(f.rpc.mock.calls.every(([method]) => method !== "question.resolve")).toBe(true);
+  });
+
+  it("leaves an ordinary question pending after a hosted owner denial", async () => {
+    const f = fixture("legacy", false);
+    await f.open();
+    mocks.resolveAnswers.mockResolvedValueOnce({ status: "denied" });
+    expect((await f.create().handleSubmission(f.submission())).statusCode).toBe(403);
+    expect(f.question.status).toBe("pending");
+    expect(f.rpc.mock.calls.every(([method]) => method !== "question.resolve")).toBe(true);
+  });
+
+  it("uses the question link when ordinary form submission is unavailable", async () => {
+    const f = fixture("legacy", false);
+    await f.open();
+    delete mocks.runtime.resolveAnswers;
+    expect(await f.open()).toMatchObject({ ephemeral_text: expect.stringContaining("original question link") });
+    expect((await f.create().handleSubmission(f.submission())).body).toMatchObject({
+      errors: { q0: expect.stringContaining("original question link") },
+    });
+    expect(mocks.resolveAnswers).not.toHaveBeenCalled();
+    expect(f.rpc.mock.calls.every(([method]) => method !== "question.resolve")).toBe(true);
+  });
+
+  it("allows only the signed requester to open a tool-created form without the hosted resolver", async () => {
+    const f = fixture();
+    delete mocks.runtime.resolveAnswers;
+    expect(await f.open("native", "other")).toHaveProperty("ephemeral_text");
+    expect(f.request).not.toHaveBeenCalledWith("/actions/dialogs/open", expect.anything());
+    expect(await f.open()).toEqual({});
+    expect(await f.create().handleSubmission(f.submission())).toEqual({ statusCode: 200, body: {} });
+    expect(f.rpc).toHaveBeenCalledWith("question.resolve", expect.objectContaining({ id }));
   });
 
   it.each(["user", "channel", "signature", "expired", "schema", "control", "bot", "route", "auth"] as const)(

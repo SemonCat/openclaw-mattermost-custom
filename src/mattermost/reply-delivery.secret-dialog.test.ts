@@ -5,6 +5,18 @@ import type { OpenClawConfig, PluginRuntime } from "../../runtime-api.js";
 import { deliverMattermostReplyPayload } from "./reply-delivery.js";
 import type { MattermostSendResult } from "./send.js";
 
+const mocks = vi.hoisted(() => ({ resolveSecret: vi.fn(), available: true }));
+
+vi.mock("openclaw/plugin-sdk/question-gateway-runtime", async (original) => {
+  const actual = await original<typeof import("openclaw/plugin-sdk/question-gateway-runtime")>();
+  return {
+    questionGatewayRuntime: {
+      ...actual.questionGatewayRuntime,
+      get resolveSecret() { return mocks.available ? mocks.resolveSecret : undefined; },
+    },
+  };
+});
+
 type DeliveryParams = Parameters<typeof deliverMattermostReplyPayload>[0];
 type TableMode = Parameters<
   DeliveryParams["core"]["channel"]["text"]["convertMarkdownTables"]
@@ -100,5 +112,23 @@ describe("Mattermost secret prompt delivery", () => {
 
     expect(sendMessage.mock.calls[0]?.[2]).not.toHaveProperty("buttons");
     expect(sendMessage.mock.calls[0]?.[2]).toHaveProperty("questionId", questionId);
+  });
+
+  it("preserves the protected link when the native secret resolver is missing", async () => {
+    const sendMessage = createSendMessageMock();
+    const questionId = "ask_0123456789abcdef0123456789abcdef";
+    const text = `🔑 Agent requests credential LANGFUSE_SECRET_KEY (secret). Reply is disabled for secrets — open to provide it: https://openclaw.example/ask/${questionId}`;
+    mocks.available = false;
+    try {
+      await deliverMattermostReplyPayload(deliveryParams({
+        text, channelData: { askUser: { questionId } },
+      }, sendMessage));
+      expect(sendMessage).toHaveBeenCalledWith(
+        "channel:town-square", text, expect.objectContaining({ questionId }),
+      );
+      expect(sendMessage.mock.calls[0]?.[2]).not.toHaveProperty("buttons");
+    } finally {
+      mocks.available = true;
+    }
   });
 });

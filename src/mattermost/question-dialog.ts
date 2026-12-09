@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
 import { z } from "zod";
 import { parseMattermostApiStatus, type MattermostClient, type MattermostPost } from "./client.js";
 import {
@@ -23,11 +24,13 @@ import {
   type MattermostInteractionResponse,
 } from "./interactions.js";
 import type { MattermostQuestionRpc } from "./question-rpc.js";
+import type { OpenClawConfig } from "./runtime-api.js";
 import { MATTERMOST_V12_TEXT_LIMIT, resolveMattermostTextLimit } from "./text-limits.js";
 
 export const MATTERMOST_QUESTION_FORM_CALLBACK = "openclaw_question_form_v1";
 const ACTION = "ocquestionform";
 const WEB_ACTION = "ocquestionformweb";
+const FORM_FALLBACK = "Native form submission is unavailable. Use the original question link.";
 const questionIdSchema = z.string().regex(/^ask_[a-f0-9]{32}$/u);
 const bindingSchema = z.object({
   version: z.literal(1),
@@ -47,7 +50,29 @@ function record(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined;
 }
 
-export function buildMattermostQuestionFormButton(questionId: string, form?: MattermostForm) {
+type ResolveQuestionAnswers = (params: {
+  cfg: OpenClawConfig;
+  questionId: string;
+  answers: Record<string, string[]>;
+  version: 2;
+  caller: { channelId: "mattermost"; accountId: string; senderId: string };
+  authorize?: () => Promise<boolean>;
+}) => Promise<{ status: "answered" | "already-terminal" | "denied" }>;
+
+function getQuestionAnswersResolver() {
+  return (questionGatewayRuntime as typeof questionGatewayRuntime & {
+    resolveAnswers?: ResolveQuestionAnswers;
+  }).resolveAnswers;
+}
+
+export function canResolveMattermostQuestionAnswers(): boolean {
+  return typeof getQuestionAnswersResolver() === "function";
+}
+
+export function buildMattermostQuestionFormButton(
+  questionId: string,
+  custom?: { form: MattermostForm; requesterId: string },
+) {
   questionIdSchema.parse(questionId);
   return {
     id: ACTION,
@@ -56,7 +81,7 @@ export function buildMattermostQuestionFormButton(questionId: string, form?: Mat
     context: {
       oc_question_form: 1,
       question_id: questionId,
-      ...(form ? { form: MattermostFormSchema.parse(form) } : {}),
+      ...(custom ? { form: MattermostFormSchema.parse(custom.form), requester_id: custom.requesterId } : {}),
     },
   };
 }
@@ -68,6 +93,7 @@ function readFormContext(context: Record<string, unknown>) {
   return {
     questionId: context.question_id as string,
     form: context.form === undefined ? undefined : MattermostFormSchema.parse(context.form),
+    requesterId: context.requester_id,
   };
 }
 
@@ -115,6 +141,7 @@ export function createMattermostQuestionDialogController(params: {
   botUserId: string;
   callbackUrl: string;
   client: MattermostClient;
+  cfg: () => OpenClawConfig;
   rpc: MattermostQuestionRpc;
   /** Re-check current account, sender and channel access and return the originating route. */
   authorize: (userId: string, post: MattermostPost) => Promise<string | null>;
@@ -129,7 +156,12 @@ export function createMattermostQuestionDialogController(params: {
     if (!sessionKey || sessionKey !== question.sessionKey) throw new Error("Form access denied");
     return { post, question, sessionKey };
   };
-  const validateForm = (question: MattermostQuestionRecord, form?: MattermostForm) => {
+  const validateForm = (
+    question: MattermostQuestionRecord,
+    { form, requesterId }: ReturnType<typeof currentControl>,
+    userId: string,
+  ) => {
+    if (form && requesterId !== userId) throw new Error("Form access denied");
     if (form && JSON.stringify(formQuestions(form).map(normalizeQuestion)) !==
       JSON.stringify(question.questions.map(normalizeQuestion))) {
       throw new Error("The form no longer matches the question");
@@ -157,9 +189,13 @@ export function createMattermostQuestionDialogController(params: {
           return { ephemeral_text: "This question is no longer pending." };
         }
         stage = "current-control";
-        const { form } = currentControl(post, params.accountId, questionId, layout === "native" ? WEB_ACTION : ACTION);
+        const control = currentControl(post, params.accountId, questionId, layout === "native" ? WEB_ACTION : ACTION);
+        const { form } = control;
         stage = "schema";
-        validateForm(question, form);
+        validateForm(question, control, payload.user_id);
+        if (!form && !canResolveMattermostQuestionAnswers()) {
+          return { ephemeral_text: FORM_FALLBACK };
+        }
         if (resolveMattermostTextLimit({ baseUrl: params.client.baseUrl }) < MATTERMOST_V12_TEXT_LIMIT) {
           throw new Error("Mattermost 12 is required");
         }
@@ -218,9 +254,10 @@ export function createMattermostQuestionDialogController(params: {
         if (state.expiresAtMs !== question.expiresAtMs || state.expiresAtMs <= Date.now()) {
           throw new Error("Form expired");
         }
-        const { form } = currentControl(post, params.accountId, state.questionId,
+        const control = currentControl(post, params.accountId, state.questionId,
           state.layout === "native" ? WEB_ACTION : ACTION);
-        validateForm(question, form);
+        const { form } = control;
+        validateForm(question, control, payload.user_id);
         if (schemaDigest(question, form) !== state.digest) throw new Error("Form changed");
         if (payload.cancelled) return { statusCode: 200, body: {} };
         const layout = state.layout ?? "native";
@@ -231,11 +268,33 @@ export function createMattermostQuestionDialogController(params: {
         } catch {
           return { statusCode: 200, body: { errors: { [field]: "Check your selections and answer every required question." } } };
         }
-        if (await params.authorize(payload.user_id, post) !== sessionKey) throw new Error("Form access denied");
+        const authorize = async () => (await params.authorize(payload.user_id, post)) === sessionKey;
+        if (!(await authorize())) throw new Error("Form access denied");
+        const resolveAnswers = getQuestionAnswersResolver();
         try {
-          await params.rpc("question.resolve", {
-            id: state.questionId, answers: { answers }, resolvedBy: `mattermost:${payload.user_id}`,
-          });
+          if (form) {
+            await params.rpc("question.resolve", {
+              id: state.questionId, answers: { answers }, resolvedBy: `mattermost:${payload.user_id}`,
+            });
+          } else if (resolveAnswers) {
+            const result = await resolveAnswers({
+              cfg: params.cfg(),
+              questionId: state.questionId,
+              answers,
+              version: 2,
+              caller: {
+                channelId: "mattermost",
+                accountId: params.accountId,
+                senderId: payload.user_id,
+              },
+              authorize,
+            });
+            if (result.status === "denied") {
+              return { statusCode: 403, body: { error: "This question is unavailable to you." } };
+            }
+          } else {
+            return { statusCode: 200, body: { errors: { [field]: FORM_FALLBACK } } };
+          }
         } catch {
           // A lost response may follow an accepted answer. Never blindly replay the mutation.
           const latest = await readMattermostQuestion(params.rpc, state.questionId);
