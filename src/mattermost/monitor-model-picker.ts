@@ -1,7 +1,6 @@
 // Mattermost plugin module owns native model-picker interactions.
 import { randomUUID } from "node:crypto";
 import { DEFAULT_PROVIDER } from "openclaw/plugin-sdk/agent-runtime";
-import type { ModelsProviderData } from "openclaw/plugin-sdk/command-auth-native";
 import { applySessionModelSelection } from "openclaw/plugin-sdk/model-session-runtime";
 import { getModelsRuntimeChoices } from "openclaw/plugin-sdk/models-provider-runtime";
 import { getSessionEntryAsync, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
@@ -57,7 +56,7 @@ export function createMattermostModelPickerInteractionHandler(
 
   const applyModelPickerSelection = async (params: {
     cfg: OpenClawConfig;
-    data: ModelsProviderData;
+    data: Awaited<ReturnType<typeof buildModelsProviderData>>;
     eventPlan: MattermostEventPlan;
     model: string;
     provider: string;
@@ -111,6 +110,8 @@ export function createMattermostModelPickerInteractionHandler(
       currentProvider,
       currentModel: currentModelId,
       modelCatalog,
+      // The host's prepared catalog carries the route capabilities used during selection.
+      thinkingCatalog: params.data.modelCatalog,
       canPersistStickyModelSelection: false,
       request: {
         provider: params.provider,

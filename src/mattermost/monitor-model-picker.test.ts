@@ -1,4 +1,8 @@
 // Mattermost tests cover native model-picker interaction dispatch ownership.
+import {
+  findCommandByNativeName,
+  resolveCommandArgChoices,
+} from "openclaw/plugin-sdk/command-auth-native";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
@@ -30,8 +34,8 @@ vi.mock("openclaw/plugin-sdk/session-store-runtime", () => ({
   resolveStorePath: () => "/tmp/mattermost-model-picker-sessions.sqlite",
 }));
 
-vi.mock("./model-picker.js", () => ({
-  buildMattermostAllowedModelRefs: () => new Set(["openai/gpt-5.4"]),
+vi.mock("./model-picker.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./model-picker.js")>()),
   parseMattermostModelPickerContext: mocks.parseContext,
   renderMattermostModelsPickerView: () => ({ text: "updated picker", buttons: [] }),
   renderMattermostProviderPickerView: () => ({ text: "provider picker", buttons: [] }),
@@ -454,6 +458,86 @@ describe("Mattermost model-picker interaction dispatch", () => {
       "✅ Model set to openai/gpt-5.4 with runtime codex for this session.",
       expect.any(Object),
     );
+  });
+
+  it.each([
+    {
+      route: "direct OpenAI Responses",
+      runtime: "openclaw",
+      baseUrl: "https://api.openai.com/v1",
+      compat: { thinkingLevels: ["medium", "persistent"] },
+      supportsPersistent: true,
+    },
+    {
+      route: "Codex advertising Persistent",
+      runtime: "codex",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      compat: { supportedReasoningEfforts: ["medium", "persistent"] },
+      supportsPersistent: true,
+    },
+    {
+      route: "fixed-effort Codex",
+      runtime: "codex",
+      baseUrl: "https://chatgpt.com/backend-api/codex",
+      compat: { supportedReasoningEfforts: ["medium"] },
+      supportsPersistent: false,
+    },
+    {
+      route: "an OpenAI-compatible endpoint",
+      runtime: "openclaw",
+      baseUrl: "https://example.invalid/v1",
+      compat: { thinkingLevels: ["medium", "persistent"] },
+      supportsPersistent: false,
+    },
+  ])("passes Astra capabilities from $route to the public SDK", async ({
+    runtime,
+    baseUrl,
+    compat,
+    supportsPersistent,
+  }) => {
+    const provider = "openai";
+    const model = "gpt-6.3-astra";
+    const ref = `${provider}/${model}`;
+    const modelCatalog = [{
+      provider, id: model, name: "GPT-6.3 Astra",
+      api: "openai-responses", baseUrl, reasoning: true, compat,
+    }];
+    mocks.parseContext.mockReturnValue({
+      action: "apply", ownerUserId: "user-1", provider, model, page: 1, runtime,
+    });
+    mocks.buildModelsProviderData.mockResolvedValue({
+      ...modelsData,
+      byProvider: new Map([[provider, new Set([model])]]),
+      modelNames: new Map([[ref, "GPT-6.3 Astra"]]),
+      modelCatalog,
+      runtimeChoicesByModel: new Map([[ref, [{ id: runtime, label: runtime, description: "" }]]]),
+    });
+    mocks.applySessionModelSelection.mockResolvedValue({
+      status: "applied", effectiveModelRef: ref, agentRuntime: runtime,
+    });
+    mocks.getSessionEntry.mockReturnValue({
+      sessionId: "session-1", providerOverride: provider, modelOverride: model,
+      agentRuntimeOverride: runtime,
+    });
+
+    await interactionFixture().click();
+
+    expect(mocks.applySessionModelSelection).toHaveBeenCalledOnce();
+    const [selection] = mocks.applySessionModelSelection.mock.calls[0]!;
+    expect(selection.request).toEqual({
+      provider, model, isDefault: false, runtime: { kind: "set", runtime },
+    });
+    expect(selection.thinkingCatalog).toBe(modelCatalog);
+
+    const command = findCommandByNativeName("think");
+    const arg = command?.args?.[0];
+    if (!command || !arg) {
+      throw new Error("expected the SDK's native think command");
+    }
+    const choices = resolveCommandArgChoices({
+      command, arg, provider, model, catalog: selection.thinkingCatalog, agentRuntime: runtime,
+    });
+    expect(choices.some(({ value }) => value === "persistent")).toBe(supportsPersistent);
   });
 
   it("applies an explicit model when the agent has no default or current model", async () => {

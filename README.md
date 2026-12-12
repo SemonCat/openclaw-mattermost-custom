@@ -37,11 +37,11 @@ self-contained plugin artifact, then install that artifact into OpenClaw's
 managed plugin directory:
 
 ```bash
-mkdir -p .artifacts/releases/adapt-2026.12.9
+mkdir -p .artifacts/releases/adapt-2026.12.10
 npm run build
-npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.9
+npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.10
 openclaw plugins install \
-  ./.artifacts/releases/adapt-2026.12.9/openclaw-mattermost-custom-2026.12.9.tgz --force
+  ./.artifacts/releases/adapt-2026.12.10/openclaw-mattermost-custom-2026.12.10.tgz --force
 ```
 
 Do not use `plugins install --link` or add this source checkout to
@@ -111,7 +111,7 @@ Compared with the official plugin, this build preserves:
 - Channel/sender tool policies through the published host's shared policy pipeline.
 - Ordered attachment delivery across posts of up to ten files, including ordinary inbound replies.
 
-This artifact targets the published OpenClaw `2026.12.9` SDK and requires an
+This artifact targets the published OpenClaw `2026.12.10` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.12.1`; this does
 not establish the runtime version of an installed Gateway.
@@ -529,6 +529,9 @@ pair is still available, and delegates validation and persistence to the host.
 The confirmation reads back the persisted selection and reports a mismatch instead
 of claiming success when a newer update won. Explicit selections of the global
 default still retain their Mattermost session pin and selected runtime.
+The picker passes the prepared route capabilities to the host when applying a
+selection. Choose reasoning separately with `/think persistent` on a GPT-6.3
+Astra route that the host reports as supporting it.
 
 An authoritative empty runtime list offers no apply button. If the host does not
 supply runtime choices for a model, the view offers a model-only confirmation;
@@ -1218,8 +1221,8 @@ The package build bundles plugin-owned TypeScript only. OpenClaw Plugin SDK,
 the plugin's declared runtime dependencies. This keeps OpenClaw core code and
 state migrations out of the plugin artifact.
 
-This release targets the published OpenClaw `2026.12.9` SDK and requires host
-and plugin API `>=2026.12.9`. Earlier hosts are not covered by this build's
+This release targets the published OpenClaw `2026.12.10` SDK and requires host
+and plugin API `>=2026.12.10`. Earlier hosts are not covered by this build's
 compatibility checks. The build verifies every emitted SDK subpath and named
 binding against the exact dev dependency in this checkout's `node_modules`;
 linked host checkouts and Gateway host overrides are not used.
@@ -1241,9 +1244,18 @@ changes in this repo's `src/`. Recheck the downstream command, callback,
 reaction, and trigger-cap behavior when upstream touches the corresponding
 files.
 
-### OpenClaw 2026.12.9 adaptation
+### OpenClaw 2026.12.10 adaptation
 
-This release builds against the exact published SDK for `v2026.12.9`
+This release builds against the exact published SDK for `v2026.12.10`
+(`0f68edcaed4adacaf1ce2df4d887bf603949b664`). The bundled Mattermost update
+advances release metadata. The standalone model/runtime picker now forwards
+the prepared route capabilities for host-side Astra reasoning validation.
+The [12.10 upstream review](docs/upstream-2026.12.10.md) records the channel
+audit and public picker contracts.
+
+### Previous OpenClaw 2026.12.9 adaptation
+
+That release builds against the exact published SDK for `v2026.12.9`
 (`1ffc7c24dd1d7def70742d88cb6137c91f8f2d39`). It routes slash commands and
 model picker actions by the fetched conversation's team, uses room and model
 provider display names, resolves account-qualified command-owner approvers, and
@@ -1643,7 +1655,7 @@ shared Mattermost contract tests and the downstream behavior tests.
 ### Test status against the published npm SDK
 
 This repo builds and tests against the published `openclaw` npm package
-(`2026.12.9`), not the OpenClaw monorepo checkout. One category of tests
+(`2026.12.10`), not the OpenClaw monorepo checkout. One category of tests
 behaves differently from the monorepo for that reason:
 
 - Ten suites import test-only Plugin SDK subpaths (`channel-test-helpers`,
