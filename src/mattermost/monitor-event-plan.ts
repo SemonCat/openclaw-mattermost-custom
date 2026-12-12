@@ -6,6 +6,7 @@ import {
 import type { ResolvedChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { resolveRuntimeConversationBindingRouteAsync } from "openclaw/plugin-sdk/conversation-binding-runtime";
 import { finalizeInboundContext } from "openclaw/plugin-sdk/reply-runtime";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { resolveMattermostGroupContext } from "../group-context.js";
 import { resolveMattermostReplyToMode } from "./accounts.js";
 import type { MattermostChannel } from "./client.js";
@@ -53,9 +54,12 @@ export async function buildMattermostEventPlan(
     return null;
   }
   const kind = resolveMattermostTrustedChatKind({ channelType });
-  const teamId = params.teamId ?? channelInfo?.team_id ?? undefined;
+  const teamId = normalizeOptionalString(params.teamId ?? channelInfo?.team_id);
   const channelName = params.channelName ?? channelInfo?.name ?? "";
-  const channelDisplay = params.channelDisplay ?? channelInfo?.display_name ?? channelName;
+  const channelDisplay =
+    normalizeOptionalString(params.channelDisplay) ??
+    normalizeOptionalString(channelInfo?.display_name) ??
+    channelName;
   const roomLabel = channelName ? `#${channelName}` : channelDisplay || `#${params.channelId}`;
   const baseRoute = monitor.core.channel.routing.resolveAgentRoute({
     cfg: monitor.cfg,
@@ -130,7 +134,8 @@ export async function buildMattermostEventPlan(
         ChatType: kind,
         ConversationRouteContextObserved: true,
         ConversationRoutePeerId: kind === "direct" ? params.senderId : params.channelId,
-        GroupChannel: channelName ? `#${channelName}` : undefined,
+        GroupSubject:
+          context.GroupSubject ?? (kind !== "direct" ? channelDisplay || roomLabel : undefined),
         GroupSpace: teamId,
         GroupSystemPrompt: groupContext.systemPrompt,
         SenderId: params.senderId,

@@ -29,6 +29,29 @@ describe("Mattermost exec approval profile", () => {
     expect(resolveMattermostExecApprovalTarget({ cfg })).toBe("channel");
   });
 
+  it("uses a qualified command owner only for the matching Mattermost account", () => {
+    const globalOwnerId = "abcdefghijklmnopqrstuvwxyz".replace("z", "0");
+    const foreignOwnerId = "abcdefghijklmnopqrstuvwxyz".replace("z", "1");
+    const cfg = {
+      commands: {
+        ownerAllowFrom: [
+          `account:mattermost:work:${ownerId}`,
+          `account:slack:work:${foreignOwnerId}`,
+          `mattermost:${globalOwnerId}`,
+        ],
+      },
+      channels: { mattermost: { accounts: { work: {}, personal: {} } } },
+    };
+
+    expect(getMattermostExecApprovalApprovers({ cfg, accountId: "work" })).toEqual([
+      ownerId,
+      globalOwnerId,
+    ]);
+    expect(getMattermostExecApprovalApprovers({ cfg, accountId: "personal" })).toEqual([
+      globalOwnerId,
+    ]);
+  });
+
   it("does not enable without a stable approver", () => {
     const cfg = {
       channels: {

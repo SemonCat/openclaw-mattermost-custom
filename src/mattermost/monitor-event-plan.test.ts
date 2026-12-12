@@ -134,3 +134,33 @@ it("selects the bound fork session before dispatch and preserves the native repl
     To: "channel:room",
   });
 });
+
+it.each([
+  { displayName: "Town Square", subject: "Town Square" },
+  { displayName: "", subject: "town-square" },
+])("projects the channel session title as $subject", async ({ displayName, subject }) => {
+  const monitor = {
+    cfg: {},
+    account: { accountId: "default", config: {} },
+    core: {
+      channel: {
+        routing: {
+          resolveAgentRoute: () => ({
+            sessionKey: "agent:main:mattermost:channel:room",
+            accountId: "default",
+          }),
+        },
+      },
+    },
+    resources: {
+      resolveChannelInfo: async () => ({ type: "O", name: "town-square", display_name: displayName }),
+    },
+  } as unknown as MattermostMonitorContext;
+  const plan = (await buildMattermostEventPlan(monitor, {
+    channelId: "room", senderId: "sender", channelDisplay: "", dropLabel: "test",
+  }))!;
+
+  const ctx = plan.finalizeContext({ RawBody: "hello" });
+  expect(ctx).toMatchObject({ GroupSubject: subject, NativeChannelId: "room" });
+  expect(ctx).not.toHaveProperty("GroupChannel");
+});

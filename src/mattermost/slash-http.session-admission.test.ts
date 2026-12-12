@@ -372,6 +372,18 @@ describe("slash-http session-admission race retry and fallback", () => {
     expect(mockState.dispatchCalls[0]?.ctxPayload).toBe(mockState.buildContext.mock.results[0]?.value);
   });
 
+  it.each(["conversation-team", ""])(
+    "uses the fetched conversation team (%j) for slash routing",
+    async (team) => {
+      mockState.hostIngress = true;
+      mockState.authDecision.channelInfo.team_id = team;
+      await runHandler({ trigger_id: "native-trigger", team_id: "team-1" });
+      expect(mockState.dispatchCalls).toHaveLength(1);
+      expect(mockState.buildContext.mock.calls[0]?.[0].conversation.spaceId).toBe(team || undefined);
+      expect(mockState.dispatchCalls[0]?.ctxPayload).toMatchObject({ GroupSpace: team || undefined });
+    },
+  );
+
   it("does not dispatch a retry after the sender loses channel access", async () => {
     mockState.hostIngress = true;
     mockState.revokeOnRetry = true;

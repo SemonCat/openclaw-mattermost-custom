@@ -550,15 +550,13 @@ export async function dispatchMattermostInboundTurn(
     anyReplyDelivered = false;
     reactions.admitQueuedFollowup();
   };
-  const settleQueuedReactions = (result?: {
+  const settleQueuedReactions = (result: {
     dispatchError: boolean;
     anyReplyDelivered: boolean;
   }) => {
     queuedReactionSettlement ??= (async () => {
       try {
-        await reactions.finishQueuedFollowup(
-          result ?? { dispatchError: queuedFollowupDeliveryError, anyReplyDelivered },
-        );
+        await reactions.finishQueuedFollowup(result);
       } finally {
         queuedFollowupActive = false;
       }
@@ -948,6 +946,7 @@ export async function dispatchMattermostInboundTurn(
     const dispatchResult = turnResult?.dispatched
       ? (turnResult.dispatchResult as MattermostReplyDispatchResult)
       : undefined;
+    const runOutcome = readAgentRunTerminalOutcome(dispatchResult);
     const finalCounts = dispatchResult?.settledReceipt?.counts.final;
     const failedFinalCount = finalCounts
       ? finalCounts.failedBeforeSend + finalCounts.failedAfterSend
@@ -1026,15 +1025,17 @@ export async function dispatchMattermostInboundTurn(
       pendingChildren.clear();
     }
     await taskProgressCard.finish({
-      outcome: readAgentRunTerminalOutcome(dispatchResult),
+      outcome: runOutcome === "aborted" ? "cancelled" : runOutcome,
       dispatchFailure,
       deliveryFailed,
       execContinuationPending: continuationOwner?.prepareInitialFinish(),
     });
     continuationOwner?.finishInitial();
     await reactions.finish({
-      dispatchError: presentationFailed,
-      anyReplyDelivered: anyReplyDelivered || hasVisibleInboundReplyDispatch(dispatchResult),
+      dispatchError: presentationFailed || runOutcome === "failed",
+      anyReplyDelivered:
+        runOutcome !== "aborted" &&
+        (anyReplyDelivered || hasVisibleInboundReplyDispatch(dispatchResult)),
     });
   };
   try {
@@ -1348,9 +1349,12 @@ export async function dispatchMattermostInboundTurn(
                     admitQueuedReactions();
                   }
                 },
-                onQueuedFollowupSettled: async () => {
+                onQueuedFollowupSettled: async (outcome) => {
                   if (!sourceQueuedLifecycleSupported && !sourceQueuedLifecycleObserved) {
-                    await settleQueuedReactions();
+                    await settleQueuedReactions({
+                      dispatchError: queuedFollowupDeliveryError || outcome === "failed",
+                      anyReplyDelivered: outcome !== "aborted" && anyReplyDelivered,
+                    });
                   }
                 },
               },

@@ -11,6 +11,7 @@ import type {
   PluginApprovalRequest,
   SystemAgentApprovalRequest,
 } from "openclaw/plugin-sdk/approval-runtime";
+import { resolveCommandOwnerEntries } from "openclaw/plugin-sdk/channel-config-helpers";
 import type { MattermostExecApprovalConfig } from "../types.js";
 import {
   listMattermostAccountIds,
@@ -55,12 +56,13 @@ export function getMattermostExecApprovalApprovers(params: {
   accountId?: string | null;
 }): string[] {
   const account = resolveMattermostAccount(params);
-  const ownerAllowFrom = Array.isArray(params.cfg.commands?.ownerAllowFrom)
-    ? params.cfg.commands.ownerAllowFrom
-    : [];
   return resolveApprovalApprovers({
     explicit: account.config.execApprovals?.approvers,
-    allowFrom: ownerAllowFrom,
+    allowFrom: resolveCommandOwnerEntries({
+      cfg: params.cfg,
+      channelId: "mattermost",
+      accountId: account.accountId,
+    }),
     extraAllowFrom: account.config.allowFrom,
     normalizeApprover: normalizeMattermostApproverId,
   });

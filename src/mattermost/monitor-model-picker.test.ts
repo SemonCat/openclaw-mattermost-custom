@@ -403,6 +403,29 @@ describe("Mattermost model-picker interaction dispatch", () => {
     expect(mocks.pinExplicitDefaultModel).not.toHaveBeenCalled();
   });
 
+  it.each(["team-1", undefined])("leaves routing to the fetched channel team (%s)", async (teamId) => {
+    const { monitor } = interactionFixture();
+    const channelInfo = {
+      id: "channel-1", type: teamId ? "O" : "D", team_id: teamId,
+    };
+    vi.mocked(monitor.resources.resolveChannelInfo).mockResolvedValueOnce(channelInfo);
+    mocks.authorize.mockResolvedValueOnce({ ok: true, commandAuthorized: true, channelInfo });
+    await createMattermostModelPickerInteractionHandler(monitor)({
+      payload: {
+        channel_id: "channel-1",
+        post_id: "picker-post-1",
+        team_id: "command-team",
+        user_id: "user-1",
+      },
+      userName: "tester",
+      context: {},
+      post: { id: "picker-post-1", channel_id: "channel-1" },
+    });
+    const planInput = mocks.buildEventPlan.mock.calls[0]?.[1];
+    expect(planInput?.channelInfo).toMatchObject({ team_id: teamId });
+    expect(planInput).not.toHaveProperty("teamId");
+  });
+
   it("submits a host-advertised runtime and reads back its persisted selection", async () => {
     mocks.parseContext.mockReturnValue({
       action: "apply", ownerUserId: "user-1", provider: "openai", model: "gpt-5.4",

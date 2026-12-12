@@ -1,7 +1,7 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { createOpenClawCodingTools } from "openclaw/plugin-sdk/agent-harness";
+import { createOpenClawCodingToolsAsync, type AnyAgentTool } from "openclaw/plugin-sdk/agent-harness";
 import { resolveChannelGroupToolsPolicy } from "openclaw/plugin-sdk/channel-policy";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { OpenClawConfig } from "./runtime-api.js";
@@ -102,9 +102,10 @@ describe("Mattermost public group tool policy", () => {
       .toThrow("Untyped toolsBySender keys are retired");
   });
 
-  it("uses the published host tool builder to intersect channel/sender policy with global deny", () => {
-    const names = (config: OpenClawConfig, senderId?: string) =>
-      createOpenClawCodingTools({
+  it("uses the published host tool builder to intersect channel/sender policy with global deny", async () => {
+    await writeFile(path.join(directory, "policy-input.txt"), "Mattermost policy fixture");
+    const buildTools = (config: OpenClawConfig, senderId?: string) =>
+      createOpenClawCodingToolsAsync({
         config, workspaceDir: directory,
         sessionKey: `agent:main:mattermost:channel:${room}`,
         messageProvider: "mattermost", groupId: room, agentAccountId: "inherited", senderId,
@@ -112,13 +113,41 @@ describe("Mattermost public group tool policy", () => {
           includeBaseCodingTools: true, includeShellTools: false,
           includeChannelTools: false, includeOpenClawTools: false, includePluginTools: false,
         },
-      }).map((tool) => tool.name).sort();
-    expect(names(cfg, sender)).toEqual(["read"]);
-    expect(names(cfg, "other")).not.toContain("write");
+      });
+    const readFixture = { path: "policy-input.txt" };
+    const permittedArgs = { read: readFixture, write: { path: "policy-output.txt", content: "fixture" } };
+    const expectGated = async (tool: AnyAgentTool) => {
+      // A per-turn refusal precedes argument validation and never touches the workspace.
+      await expect(tool.execute(`deny-${tool.name}`, {})).resolves.toMatchObject({
+        details: { gated: true },
+      });
+    };
+    const expectCallable = async (
+      tools: AnyAgentTool[],
+      allowed: readonly (keyof typeof permittedArgs)[],
+    ) => {
+      for (const tool of tools) {
+        const permitted = allowed.find((name) => name === tool.name);
+        if (permitted) {
+          const result = await tool.execute(`allow-${tool.name}`, permittedArgs[permitted]);
+          expect(result.details).not.toMatchObject({ gated: true });
+        } else {
+          await expectGated(tool);
+        }
+      }
+      expect(tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(allowed));
+    };
+
+    await expectCallable(await buildTools(cfg, sender), ["read"]);
+    await expectGated((await buildTools(cfg, "other")).find((tool) => tool.name === "write")!);
     const exactAllow = { channels: { mattermost: { groups: { [room]: { tools: rootPolicy } } } } };
-    expect(names(exactAllow)).toEqual(["read", "write"]);
-    expect(names({ ...exactAllow, tools: { deny: ["read"] } })).toEqual(["write"]);
-    expect(names({ ...cfg, tools: { deny: ["read"] } }, sender)).toEqual([]);
-    expect(names({ channels: { mattermost: { groups: { [room]: { tools: {} } } } } })).toContain("read");
+    await expectCallable(await buildTools(exactAllow), ["read", "write"]);
+    await expectCallable(await buildTools({ ...exactAllow, tools: { deny: ["read"] } }), ["write"]);
+    await expectCallable(await buildTools({ ...cfg, tools: { deny: ["read"] } }, sender), []);
+    const emptyPolicy = { channels: { mattermost: { groups: { [room]: { tools: {} } } } } };
+    const read = (await buildTools(emptyPolicy)).find((tool) => tool.name === "read")!;
+    await expect(read.execute("allow-empty-policy-read", readFixture)).resolves.toMatchObject({
+      content: [{ type: "text", text: "Mattermost policy fixture" }],
+    });
   });
 });

@@ -16,6 +16,7 @@ import { safeEqualSecret } from "openclaw/plugin-sdk/security-runtime";
 import { getSessionEntryAsync, resolveStorePath } from "openclaw/plugin-sdk/session-store-runtime";
 import { recordDeliveredCommandExchange } from "openclaw/plugin-sdk/session-transcript-runtime";
 import { isPrivateNetworkOptInEnabled } from "openclaw/plugin-sdk/ssrf-runtime";
+import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { resolveMattermostGroupContext } from "../group-context.js";
 import {
@@ -800,7 +801,8 @@ export function createSlashCommandHttpHandler(params: SlashHttpHandlerParams) {
         channelId,
         senderId,
         senderName,
-        teamId: payload.team_id,
+        // The callback team identifies the registered command. The room owns routing.
+        teamId: normalizeOptionalString(auth.channelInfo?.team_id),
         triggerId: payload.trigger_id,
         rootId: payload.root_id,
         fork,
@@ -839,7 +841,7 @@ async function handleSlashCommandAsync(params: {
   channelId: string;
   senderId: string;
   senderName: string;
-  teamId: string;
+  teamId?: string;
   kind: "direct" | "group" | "channel";
   chatType: "direct" | "group" | "channel";
   channelName: string;

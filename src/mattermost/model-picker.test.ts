@@ -122,6 +122,17 @@ describe("Mattermost model picker", () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
+  it("displays catalog provider names while keeping the provider ID in callbacks", () => {
+    const labeled = { ...data, providerNames: new Map([["openai", "OpenAI"]]) };
+    const providers = renderMattermostProviderPickerView({ ownerUserId: "user-1", data: labeled });
+    expect(providers.buttons.flat()).toContainEqual(expect.objectContaining({
+      text: "OpenAI (2)", context: expect.objectContaining({ provider: "openai" }),
+    }));
+    expect(renderMattermostModelsPickerView({
+      ownerUserId: "user-1", data: labeled, provider: "openai",
+    }).text).toContain("Models (OpenAI) - 2 available");
+  });
+
   it("keeps full model and runtime identities in confirmation callbacks", () => {
     const model = `gpt-${"long-model/".repeat(20)}`;
     const runtimeData = {

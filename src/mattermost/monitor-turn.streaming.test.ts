@@ -7,10 +7,12 @@ import {
 } from "openclaw/plugin-sdk/reply-runtime";
 import {
   createChannelPartialDeliveryError,
+  type AgentRunTerminalOutcome,
   type ChannelInboundTurnPlan,
 } from "openclaw/plugin-sdk/channel-inbound";
 import { createMessageReceiptFromOutboundResults } from "openclaw/plugin-sdk/channel-outbound";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MATTERMOST_STATUS_REACTION_EMOJIS } from "./ack-reactions.js";
 import { resolveMattermostAccount } from "./accounts.js";
 import {
   MattermostApiError,
@@ -133,6 +135,7 @@ function fixture(
     }) as MattermostClient["fetchImpl"],
   };
   let script: Script = async () => {};
+  let runOutcome: AgentRunTerminalOutcome = "completed";
   let progressOffer: ReplyDispatchRuntimeInfo["adoptProgressDraft"];
   const sessionKey = "agent:main:mattermost:channel:channel-1";
   const core = {
@@ -181,7 +184,7 @@ function fixture(
               return {
                 queuedFinal: false,
                 counts: options.dispatcher.getQueuedCounts(),
-                [Symbol.for("openclaw.agentRunTerminalOutcome")]: "completed",
+                [Symbol.for("openclaw.agentRunTerminalOutcome")]: runOutcome,
               };
             },
           });
@@ -250,6 +253,7 @@ function fixture(
     await params.dispatcher.waitForIdle();
   };
   return { run, final, calls, posts, monitor,
+    setRunOutcome: (outcome: AgentRunTerminalOutcome) => { runOutcome = outcome; },
     offerProgressDraft: (offer: NonNullable<typeof progressOffer>) => { progressOffer = offer; } };
 }
 
@@ -1553,6 +1557,39 @@ describe("Mattermost monitor streaming boundaries", () => {
       expect(writes.some((call) => call.path === "/posts/post-2/patch" && call.body.message === "Stopped.")).toBe(true);
     },
   );
+
+  it.each([
+    { outcome: "aborted", cardStatus: "Cancelled" },
+    { outcome: "failed", cardStatus: "Failed" },
+  ] as const)("settles a $outcome run from the dispatch result alone", async ({ outcome, cardStatus }) => {
+    const f = fixture("off");
+    f.monitor.cfg.messages = {
+      ackReaction: "eyes",
+      ackReactionScope: "all",
+      statusReactions: { enabled: true },
+    };
+    f.setRunOutcome(outcome);
+    normalSend.mockResolvedValueOnce({ channelId: "channel-1", messageId: "outcome-reply" });
+    await f.run(async (params) => {
+      await params.replyOptions?.onPlanUpdate?.({
+        steps: [{ step: "Inspect", status: "in_progress" }],
+      });
+      await f.final(params, outcome === "aborted" ? "Stopped." : "The run failed.");
+    });
+
+    expect(f.posts.get("post-1")?.message).toContain(`Task progress · ${cardStatus}`);
+    const reactions = f.calls.filter((call) =>
+      call.path === "/reactions" || call.path.startsWith("/users/bot/posts/source-post/reactions/"),
+    );
+    expect(reactions.some((call) => call.method === "DELETE")).toBe(true);
+    const addedEmojis = reactions.filter((call) => call.method === "POST").map((call) => call.body.emoji_name);
+    expect(addedEmojis).not.toContain(MATTERMOST_STATUS_REACTION_EMOJIS.done);
+    if (outcome === "failed") {
+      expect(addedEmojis).toContain(MATTERMOST_STATUS_REACTION_EMOJIS.error);
+    } else {
+      expect(addedEmojis).not.toContain(MATTERMOST_STATUS_REACTION_EMOJIS.error);
+    }
+  });
 
   it("records a post-dispatch provider failure on the task card above the error reply", async () => {
     const f = fixture("off");

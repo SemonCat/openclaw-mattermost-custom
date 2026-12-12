@@ -419,7 +419,7 @@ describe("slash-http cfg threading", () => {
     );
   });
 
-  it("keeps authoritative route and team scope on direct slash conversations", async () => {
+  it("keeps the authoritative direct route without inheriting the command team", async () => {
     mockState.resolveMattermostModelPickerEntry.mockReturnValueOnce(null);
     mockState.parseSlashCommandPayload.mockReturnValueOnce({
       token: "valid-token",
@@ -473,7 +473,7 @@ describe("slash-http cfg threading", () => {
           ChatType: "direct",
           ConversationRouteContextObserved: true,
           ConversationRoutePeerId: "user-1",
-          GroupSpace: "team-1",
+          GroupSpace: undefined,
           InboundAccessAuthorized: true,
         }),
       }),

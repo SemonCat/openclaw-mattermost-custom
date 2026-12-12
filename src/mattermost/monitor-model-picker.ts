@@ -214,14 +214,12 @@ export function createMattermostModelPickerInteractionHandler(
       return { ephemeral_text: denyText };
     }
 
-    const teamId = auth.channelInfo.team_id ?? params.payload.team_id ?? undefined;
     const eventPlan = await buildMattermostEventPlan(eventMonitor, {
       channelId: params.payload.channel_id,
       senderId: params.payload.user_id,
       postId: params.post.id || params.payload.post_id,
       threadRootId: params.post.root_id,
       channelInfo: auth.channelInfo,
-      teamId,
       channelName: auth.channelName,
       channelDisplay: auth.channelDisplay,
       dropLabel: "model picker event",

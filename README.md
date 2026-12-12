@@ -37,11 +37,11 @@ self-contained plugin artifact, then install that artifact into OpenClaw's
 managed plugin directory:
 
 ```bash
-mkdir -p .artifacts/releases/adapt-2026.12.8
+mkdir -p .artifacts/releases/adapt-2026.12.9
 npm run build
-npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.8
+npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.9
 openclaw plugins install \
-  ./.artifacts/releases/adapt-2026.12.8/openclaw-mattermost-custom-2026.12.8.tgz --force
+  ./.artifacts/releases/adapt-2026.12.9/openclaw-mattermost-custom-2026.12.9.tgz --force
 ```
 
 Do not use `plugins install --link` or add this source checkout to
@@ -111,7 +111,7 @@ Compared with the official plugin, this build preserves:
 - Channel/sender tool policies through the published host's shared policy pipeline.
 - Up to ten ordered attachments on one post, including ordinary inbound replies.
 
-This artifact targets the published OpenClaw `2026.12.8` SDK and requires an
+This artifact targets the published OpenClaw `2026.12.9` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.12.1`; this does
 not establish the runtime version of an installed Gateway.
@@ -124,9 +124,9 @@ operator scopes, or change channel and sender allowlists.
 
 When `messages.statusReactions.enabled` is true, received posts show the configured
 acknowledgement, followed by event-driven thinking, tool, and compaction reactions.
-Successful delivery leaves a completion reaction; actual dispatch or delivery
-failures leave an error reaction. Terminal settlement clears the earlier reaction
-trail. Elapsed silence adds no hourglass or warning markers and does not imply that
+Successful delivery leaves a completion reaction. Run, dispatch and delivery
+failures leave an error reaction. A stopped run clears the activity reactions.
+Elapsed silence adds no hourglass or warning markers and does not imply that
 work has stalled. Steered posts follow their active owner; queued follow-ups keep
 their receipt until admission and settle with their own turn. Without explicit
 status-reaction enablement, posts retain the existing plain acknowledgement.
@@ -136,8 +136,8 @@ configured queue mode predicted steering. Hosts advertising
 `queued-source-lifecycle-v1` send admitted/tool/settled reactions to the original
 source posts using their own delivery and error facts; refreshed renderer
 callbacks cannot promote a different waiting source. Admission retries retain
-the receipt until that source runs and reaches a terminal outcome. Older hosts
-retain the legacy queue callback path.
+the receipt until that source runs and reaches a terminal outcome. OpenClaw
+2026.12.9 provides the terminal outcome on the standard queue callback path.
 
 Mutable message-tool actions and bounded search are enabled by default for this
 personal downstream plugin. Each gate can still be disabled globally or per account:
@@ -1217,8 +1217,8 @@ The package build bundles plugin-owned TypeScript only. OpenClaw Plugin SDK,
 the plugin's declared runtime dependencies. This keeps OpenClaw core code and
 state migrations out of the plugin artifact.
 
-This release targets the published OpenClaw `2026.12.8` SDK and requires host
-and plugin API `>=2026.12.8`. Earlier hosts are not covered by this build's
+This release targets the published OpenClaw `2026.12.9` SDK and requires host
+and plugin API `>=2026.12.9`. Earlier hosts are not covered by this build's
 compatibility checks. The build verifies every emitted SDK subpath and named
 binding against the exact dev dependency in this checkout's `node_modules`;
 linked host checkouts and Gateway host overrides are not used.
@@ -1240,7 +1240,17 @@ changes in this repo's `src/`. Recheck the downstream command, callback,
 reaction, and trigger-cap behavior when upstream touches the corresponding
 files.
 
-### OpenClaw 2026.12.8 adaptation
+### OpenClaw 2026.12.9 adaptation
+
+This release builds against the exact published SDK for `v2026.12.9`
+(`1ffc7c24dd1d7def70742d88cb6137c91f8f2d39`). It routes slash commands and
+model picker actions by the fetched conversation's team, uses room and model
+provider display names, resolves account-qualified command-owner approvers, and
+uses the host's stop outcome to settle progress and reactions. The
+[12.9 upstream review](docs/upstream-2026.12.9.md) records the channel audit and
+Core contracts.
+
+### Previous OpenClaw 2026.12.8 adaptation
 
 This release builds against the exact published SDK for `v2026.12.8`
 (`d62c5728597f6dd708ac856b25befb3f62b1fca1`). The bundled Mattermost change
@@ -1632,7 +1642,7 @@ shared Mattermost contract tests and the downstream behavior tests.
 ### Test status against the published npm SDK
 
 This repo builds and tests against the published `openclaw` npm package
-(`2026.12.8`), not the OpenClaw monorepo checkout. One category of tests
+(`2026.12.9`), not the OpenClaw monorepo checkout. One category of tests
 behaves differently from the monorepo for that reason:
 
 - Ten suites import test-only Plugin SDK subpaths (`channel-test-helpers`,

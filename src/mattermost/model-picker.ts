@@ -333,7 +333,7 @@ export function renderMattermostProviderPickerView(params: {
     buildButton({
       action: "list",
       ownerUserId: params.ownerUserId,
-      text: `${provider} (${params.data.byProvider.get(provider)?.size ?? 0})`,
+      text: `${params.data.providerNames?.get(provider) ?? provider} (${params.data.byProvider.get(provider)?.size ?? 0})`,
       provider,
       page: 1,
       style: provider === currentProvider ? "primary" : "default",
@@ -427,7 +427,7 @@ export function renderMattermostModelsPickerView(params: {
 
   return {
     text: [
-      `Models (${provider}) - ${page.totalItems} available`,
+      `Models (${params.data.providerNames?.get(provider) ?? provider}) - ${page.totalItems} available`,
       formatCurrentModelLine(params.currentModel),
       `Page ${page.page}/${page.totalPages}`,
       "Select a model to choose how to run it.",
