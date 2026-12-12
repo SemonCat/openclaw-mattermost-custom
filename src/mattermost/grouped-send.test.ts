@@ -198,7 +198,7 @@ describe("Mattermost exact-post quotes", () => {
   });
 });
 
-describe("one-post Mattermost attachment collections", () => {
+describe("Mattermost attachment collections", () => {
   it("keeps a Markdown link intact across the default file caption limit", async () => {
     await fixture({ count: 1 }, async (f) => {
       const sentence = "The finance team reviewed the totals and approved the revised figures. ";
@@ -445,18 +445,125 @@ describe("one-post Mattermost attachment collections", () => {
     });
   });
 
-  it("accepts ten files and rejects eleven before any upload", async () => {
+  it("keeps ten files on a single post", async () => {
     await fixture({ count: 10 }, async (f) => {
       await prepareAndSend(f);
       expect(f.requests).toHaveLength(11);
       expect(JSON.parse(f.requests[10].body).file_ids).toHaveLength(10);
-      f.files.push(path.join(f.directory, "11.txt"));
-      await expect(prepareAndSend(f)).rejects.toThrow("at most 10 attachments");
-      await expect(mattermostPlugin.outbound!.sendPayload!({
-        cfg: f.cfg, to: `channel:${channelId}`, text: "",
-        payload: { mediaUrls: f.files }, mediaLocalRoots: [f.directory],
-      })).rejects.toThrow("at most 10 attachments");
-      expect(f.requests).toHaveLength(11);
+    });
+  });
+
+  it.each(["host payload", "inbound reply", "message action"])(
+    "delivers twelve attachments in two ordered posts through the %s path",
+    async (seam) => {
+      // Each group fits the budget. All twelve together exceed it.
+      await fixture({ count: 12, byteLimit: 36 }, async (f) => {
+        const delivered = vi.fn();
+        const payload = { text: "caption", mediaUrls: f.files };
+        const result = seam === "host payload"
+          ? await mattermostPlugin.message!.send!.payload!({
+              cfg: f.cfg, to: `channel:${channelId}`, text: payload.text, payload,
+              mediaLocalRoots: [f.directory], threadId: rootId,
+              deliveryQueueId: "resumed-final", deliveryPartCount: 1, deliveryPartIndex: 0,
+              onDeliveryResult: delivered,
+            })
+          : seam === "inbound reply"
+            ? await deliverMattermostReplyPayload({
+                cfg: f.cfg, core: {
+                  channel: { text: { convertMarkdownTables: (s: string) => s, resolveChunkMode: () => "length" } },
+                } as unknown as PluginRuntime,
+                payload, channelId, accountId: "default", agentId: "main", replyToId: rootId,
+                textLimit: 4096, tableMode: "off", sendMessage: sendMessageMattermost,
+              })
+            : await prepareAndSend(f);
+
+        const uploads = f.requests.filter((r) => r.path === "/api/v4/files");
+        expect(uploads.map((r) => r.body.match(/filename="([^"]+)"/)?.[1]))
+          .toEqual(f.files.map((file) => path.basename(file)));
+        const postPath = seam === "message action" ? "/api/v4/posts?silent=true" : "/api/v4/posts";
+        expect(f.requests.map((r) => r.path)).toEqual([
+          ...Array(6).fill("/api/v4/files"), postPath,
+          ...Array(6).fill("/api/v4/files"), postPath,
+        ]);
+        const posts = f.requests.filter((r) => r.path === postPath).map((r) => JSON.parse(r.body));
+        expect(posts.map(({ message, root_id, file_ids }) => ({ message, root_id, file_ids }))).toEqual([
+          { message: "caption", root_id: rootId, file_ids: Array.from({ length: 6 }, (_, i) => fileId(i + 1)) },
+          { message: "", root_id: rootId, file_ids: Array.from({ length: 6 }, (_, i) => fileId(i + 7)) },
+        ]);
+        expect(listMessageReceiptPlatformIds(result.receipt!)).toEqual(["post-1", "post-2"]);
+        if (seam === "host payload") {
+          expect(delivered.mock.calls.map(([entry]) => listMessageReceiptPlatformIds(entry.receipt)))
+            .toEqual([["post-1"], ["post-2"]]);
+          expect(posts.map((post) => [post.props.openclaw_delivery.part_index, post.props.openclaw_delivery.part_count]))
+            .toEqual([[0, 2], [1, 2]]);
+        }
+      });
+    },
+  );
+
+  it.each(["upload", "byte limit", "post rejection", "missing id", "cancelled"] as const)(
+    "reports the accepted prefix and stops attachment delivery on %s",
+    async (failure) => {
+      const controller = new AbortController();
+      await fixture({
+        count: 21,
+        byteLimit: 42,
+        uploadFailure: failure === "upload" ? 9 : undefined,
+        postFailure: failure === "post rejection" ? 2 : undefined,
+        missingId: failure === "missing id" ? 2 : undefined,
+        afterPost: (count) => {
+          if (failure === "cancelled" && count === 1) {
+            controller.abort(new Error("retired after first batch"));
+          }
+        },
+      }, async (f) => {
+        if (failure === "byte limit") await writeFile(f.files[8], "x".repeat(40));
+        const delivered = vi.fn();
+        const dispatch = vi.fn();
+        const error = await mattermostPlugin.message!.send!.payload!({
+          cfg: f.cfg, to: `channel:${channelId}`, text: "caption",
+          payload: { text: "caption", mediaUrls: f.files },
+          mediaLocalRoots: [f.directory], threadId: rootId, signal: controller.signal,
+          onPlatformSendDispatch: dispatch, onDeliveryResult: delivered,
+        }).catch((cause: unknown) => cause);
+
+        expect(isChannelPartialDeliveryError(error)).toBe(true);
+        expect(error).toMatchObject({
+          deliveryResult: { visibleReplySent: true, messageIds: ["post-1"], content: "caption" },
+        });
+        expect(delivered.mock.calls.map(([entry]) => entry.messageId)).toEqual(["post-1"]);
+        const lastCreateAttempt = failure === "post rejection" || failure === "missing id";
+        expect(dispatch).toHaveBeenCalledTimes(lastCreateAttempt ? 2 : 1);
+        const remainingUploads = lastCreateAttempt ? 7 : failure === "upload" ? 2 : failure === "byte limit" ? 1 : 0;
+        expect(f.requests.map((r) => r.path)).toEqual([
+          ...Array(7).fill("/api/v4/files"), "/api/v4/posts",
+          ...Array(remainingUploads).fill("/api/v4/files"),
+          ...(lastCreateAttempt ? ["/api/v4/posts"] : []),
+        ]);
+        if (lastCreateAttempt) {
+          expect(JSON.parse(f.requests.at(-1)!.body)).toMatchObject({
+            message: "", root_id: rootId, file_ids: Array.from({ length: 7 }, (_, i) => fileId(i + 8)),
+          });
+        }
+      });
+    },
+  );
+
+  it("sends remaining media batches before caption overflow and marks the actual post count", async () => {
+    await fixture({ count: 11, textLimit: 8 }, async (f) => {
+      const text = "abcdefgh ijklmnop";
+      const result = await mattermostPlugin.outbound!.sendPayload!({
+        cfg: f.cfg, to: `channel:${channelId}`, text, payload: { text, mediaUrls: f.files },
+        mediaLocalRoots: [f.directory], replyToId: rootId,
+        deliveryQueueId: "media-and-text", deliveryPartIndex: 0, deliveryPartCount: 1,
+      });
+      const posts = f.requests.filter((r) => r.path === "/api/v4/posts").map((r) => JSON.parse(r.body));
+      expect(posts.map((post) => [post.message, post.file_ids?.length, post.root_id])).toEqual([
+        ["abcdefgh", 6, rootId], ["", 5, rootId], ["ijklmnop", undefined, rootId],
+      ]);
+      expect(posts.map((post) => [post.props.openclaw_delivery.part_index, post.props.openclaw_delivery.part_count]))
+        .toEqual([[0, 3], [1, 3], [2, 3]]);
+      expect(listMessageReceiptPlatformIds(result.receipt!)).toEqual(["post-1", "post-2", "post-3"]);
     });
   });
 

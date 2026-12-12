@@ -109,7 +109,7 @@ Compared with the official plugin, this build preserves:
 - Backlog-aware text debounce with sender/thread isolation and bounded batches.
 - Explicit per-send silent delivery on servers supporting Mattermost's silent API.
 - Channel/sender tool policies through the published host's shared policy pipeline.
-- Up to ten ordered attachments on one post, including ordinary inbound replies.
+- Ordered attachment delivery across posts of up to ten files, including ordinary inbound replies.
 
 This artifact targets the published OpenClaw `2026.12.9` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
@@ -488,28 +488,29 @@ mention increments. Only integration authors may request it; a human/PAT sender
 can receive HTTP 403. The plugin reports that rejection without retrying as a
 normal notification.
 
-For one post with multiple files, pass `mediaUrls` or `attachments` entries with
-supported media/path fields. Ordinary inbound reply collections use the same
-grouped sender. All authorized files upload in order before one post receives
-their ordered `file_ids`. The limit is ten files, with a combined byte budget
-of the smaller of the effective media limit and 20 MiB (20 MiB when no explicit
-limit exists). Single-file behavior retains its existing SDK limit and remote
-URL fallback. Grouped sends fail before post creation when any upload fails;
-they never silently create a partial attachment post. Local-root, SSRF,
-cancellation, and current sender checks apply between awaited operations.
+For multiple files, pass `mediaUrls` or `attachments` entries with supported
+media/path fields. Ordinary inbound replies use the same sender. The sender
+balances collections across the fewest posts needed, with up to ten files per
+post and the original file order. Twelve files produce two posts of six in the
+same destination or thread. Each group uploads before its post is created, with
+a combined byte budget of the smaller of the effective media limit and 20 MiB
+(20 MiB when no explicit limit exists). Single-file sends keep the SDK limit and
+remote URL fallback. Local-root, SSRF, cancellation, and current sender checks
+apply between awaited operations.
 
-For a single file or a group, the first post carries the attachments, the first
-permitted Markdown text chunk, and supported presentation controls. Text
-overflow follows as text-only posts using the effective server/account limit
-and configured streaming chunk mode. Receipts preserve every known post identity, including when a later
-chunk fails. An accepted create with an unreadable/missing identity stops
-delivery without a blind create retry or deleting accepted attachments.
+The first post carries its attachments, the first permitted Markdown text chunk,
+and supported presentation controls. Further attachment posts carry files only.
+Caption overflow follows as text-only posts using the effective server/account
+limit and configured streaming chunk mode. If a later group fails, delivery
+stops and reports the failure with the identities of the posts already accepted.
+An accepted create with an unreadable/missing identity stops delivery without a
+blind create retry.
 Failed preparation can leave uploaded, unattached files: the verified provider
 file API has no standalone delete route, so cleanup remains server-managed.
 No cleanup REST endpoint or plugin capability was added.
 
 Signed delivery markers describe the actual post count when a single durable
-intent expands into caption overflow. For an already counted multi-payload
+intent expands into attachment batches or caption overflow. For an already counted multi-payload
 intent that expands locally, markers are omitted rather than signing an
 incorrect batch count. Media unknown-send reconciliation remains unsupported;
 accepted receipts and accepted-without-ID failures keep their existing meaning.

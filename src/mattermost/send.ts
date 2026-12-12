@@ -31,7 +31,7 @@ import { getMattermostRuntime } from "../runtime.js";
 import { resolveMattermostAccount } from "./accounts.js";
 import { createMattermostPostWithButtonFallback } from "./button-delivery.js";
 import {
-  assertMattermostAttachmentCount,
+  batchMattermostAttachments,
   MATTERMOST_GROUPED_MEDIA_MAX_BYTES,
 } from "./attachment-limits.js";
 import {
@@ -568,7 +568,6 @@ export async function sendMessageMattermost(
   const logger = core.logging.getChildLogger({ module: "mattermost" });
   const mediaUrls = (opts.mediaUrls?.length ? opts.mediaUrls : [opts.mediaUrl ?? ""])
     .map((url) => url.trim()).filter(Boolean);
-  assertMattermostAttachmentCount(mediaUrls);
   opts.signal?.throwIfAborted();
   const { cfg, accountId, client, questionFinalizationClient, channelId, mediaMaxBytes } =
     await resolveMattermostSendContext(to, opts);
@@ -622,12 +621,11 @@ export async function sendMessageMattermost(
     }
   }
   let message = normalizeOptionalString(stripMattermostLocalFileLinks(text)) ?? "";
-  let fileIds: string[] | undefined;
   let uploadError: Error | undefined;
   const grouped = mediaUrls.length > 1;
-  // Bound the complete group as well as each SDK media read. Single-file sends
+  // Bound each post's group as well as each SDK media read. Single-file sends
   // retain their existing SDK default/explicit limit and URL fallback.
-  let remainingBytes = grouped
+  const batchMaxBytes = grouped
     ? Math.min(mediaMaxBytes ?? MATTERMOST_GROUPED_MEDIA_MAX_BYTES, MATTERMOST_GROUPED_MEDIA_MAX_BYTES)
     : mediaMaxBytes;
   const configuredMediaAccess = resolveOutboundMediaAccessForConfig(cfg);
@@ -635,49 +633,57 @@ export async function sendMessageMattermost(
   const mediaAccess = blockedHostnames?.length
     ? { blockedHostnames: [...(configuredMediaAccess?.blockedHostnames ?? []), ...blockedHostnames] }
     : configuredMediaAccess;
-  for (const mediaUrl of mediaUrls) {
-    try {
-      client.assertRequestCurrent?.();
-      if (remainingBytes !== undefined && remainingBytes <= 0) {
-        throw new Error("Mattermost attachment aggregate byte limit exceeded");
-      }
-      const media = await loadOutboundMediaFromUrl(mediaUrl, {
-        maxBytes: remainingBytes,
-        mediaAccess,
-        mediaLocalRoots: opts.mediaLocalRoots,
-        mediaReadFile: opts.mediaReadFile,
-        workspaceDir: opts.workspaceDir,
-      });
-      client.assertRequestCurrent?.();
-      if (remainingBytes !== undefined && media.buffer.length > remainingBytes) {
-        throw new Error("Mattermost attachment aggregate byte limit exceeded");
-      }
-      const fileInfo = await uploadMattermostFile(client, {
-        channelId,
-        buffer: media.buffer,
-        fileName: media.fileName ?? `upload${extensionForMime(media.contentType) ?? ""}`,
-        contentType: media.contentType ?? undefined,
-        signal: opts.signal,
-      });
-      client.assertRequestCurrent?.();
-      (fileIds ??= []).push(fileInfo.id);
-      if (remainingBytes !== undefined) remainingBytes -= media.buffer.length;
-    } catch (err) {
-      client.assertRequestCurrent?.();
-      uploadError = err instanceof Error ? err : new Error(String(err));
-      if (grouped || opts.requireMediaUpload || mediaMaxBytes !== undefined) {
-        throw new Error(`Mattermost media upload failed: ${uploadError.message}`, {
-          cause: err,
+  const uploadAttachments = async (urls: readonly string[]): Promise<string[]> => {
+    const fileIds: string[] = [];
+    let remainingBytes = batchMaxBytes;
+    for (const mediaUrl of urls) {
+      try {
+        client.assertRequestCurrent?.();
+        if (remainingBytes !== undefined && remainingBytes <= 0) {
+          throw new Error("Mattermost attachment aggregate byte limit exceeded");
+        }
+        const media = await loadOutboundMediaFromUrl(mediaUrl, {
+          maxBytes: remainingBytes,
+          mediaAccess,
+          mediaLocalRoots: opts.mediaLocalRoots,
+          mediaReadFile: opts.mediaReadFile,
+          workspaceDir: opts.workspaceDir,
         });
+        client.assertRequestCurrent?.();
+        if (remainingBytes !== undefined && media.buffer.length > remainingBytes) {
+          throw new Error("Mattermost attachment aggregate byte limit exceeded");
+        }
+        const fileInfo = await uploadMattermostFile(client, {
+          channelId,
+          buffer: media.buffer,
+          fileName: media.fileName ?? `upload${extensionForMime(media.contentType) ?? ""}`,
+          contentType: media.contentType ?? undefined,
+          signal: opts.signal,
+        });
+        client.assertRequestCurrent?.();
+        fileIds.push(fileInfo.id);
+        if (remainingBytes !== undefined) remainingBytes -= media.buffer.length;
+      } catch (err) {
+        client.assertRequestCurrent?.();
+        uploadError = err instanceof Error ? err : new Error(String(err));
+        if (grouped || opts.requireMediaUpload || mediaMaxBytes !== undefined) {
+          throw new Error(`Mattermost media upload failed: ${uploadError.message}`, {
+            cause: err,
+          });
+        }
+        if (core.logging.shouldLogVerbose()) {
+          logger.debug?.(
+            `mattermost send: media upload failed, falling back to URL text: ${String(err)}`,
+          );
+        }
+        message = normalizeMessage(message, isHttpUrl(mediaUrl) ? mediaUrl : "");
       }
-      if (core.logging.shouldLogVerbose()) {
-        logger.debug?.(
-          `mattermost send: media upload failed, falling back to URL text: ${String(err)}`,
-        );
-      }
-      message = normalizeMessage(message, isHttpUrl(mediaUrl) ? mediaUrl : "");
     }
-  }
+    return fileIds;
+  };
+  const [firstBatch, ...remainingBatches] = batchMattermostAttachments(mediaUrls);
+  // The first upload can discover the effective Mattermost text limit.
+  const firstFileIds = firstBatch?.length ? await uploadAttachments(firstBatch) : [];
 
   if (message) {
     const tableMode = resolveMarkdownTableMode({
@@ -688,7 +694,7 @@ export async function sendMessageMattermost(
     message = renderMattermostMarkdown(message, tableMode);
   }
 
-  if (!message && (!fileIds || fileIds.length === 0)) {
+  if (!message && firstFileIds.length === 0) {
     if (uploadError) {
       throw new Error(`Mattermost media upload failed: ${uploadError.message}`, {
         cause: uploadError,
@@ -697,7 +703,7 @@ export async function sendMessageMattermost(
     throw new Error("Mattermost message is empty");
   }
 
-  const chunks = fileIds?.length && message
+  const chunks = firstFileIds.length && message
     ? chunkMarkdownTextWithMode(
         message,
         resolveMattermostTextLimit({
@@ -707,11 +713,16 @@ export async function sendMessageMattermost(
         resolveChunkMode(cfg, "mattermost", accountId),
       )
     : [message];
+  const parts: Array<{ text: string; attachments?: readonly string[] }> = [
+    { text: chunks[0] ?? "" },
+    ...remainingBatches.map((attachments) => ({ text: "", attachments })),
+    ...chunks.slice(1).map((text) => ({ text })),
+  ];
   const results: MattermostSendResult[] = [];
   // A host-counted multi-payload batch cannot safely be renumbered locally.
   // Media reconciliation is unsupported; omit markers for that nested fanout
   // rather than sign a false total. A single intent can describe all its parts.
-  const canMark = chunks.length === 1 ||
+  const canMark = parts.length === 1 ||
     ((opts.deliveryPartIndex ?? 0) === 0 && (opts.deliveryPartCount ?? 1) === 1);
   const delivery = () => createAcceptedChannelDeliveryResult({
     results: results.map((result) => ({ receipt: result.receipt })),
@@ -720,8 +731,11 @@ export async function sendMessageMattermost(
     content: results.map((result) => result.content).filter(Boolean).join("\n"),
   });
   try {
-    for (const [index, chunk] of chunks.entries()) {
+    for (const [index, { text: chunk, attachments }] of parts.entries()) {
       client.assertRequestCurrent?.();
+      const fileIds = index === 0
+        ? firstFileIds
+        : attachments ? await uploadAttachments(attachments) : undefined;
       if (opts.forkRecap !== undefined) {
         const { verifyMattermostForkRecap } = await import("./conversation-fork.js");
         await verifyMattermostForkRecap({
@@ -738,8 +752,8 @@ export async function sendMessageMattermost(
         queueId: canMark ? opts.deliveryQueueId : undefined,
         channelId,
         rootId: opts.replyToId,
-        deliveryPartIndex: chunks.length > 1 ? index : opts.deliveryPartIndex,
-        deliveryPartCount: chunks.length > 1 ? chunks.length : opts.deliveryPartCount,
+        deliveryPartIndex: parts.length > 1 ? index : opts.deliveryPartIndex,
+        deliveryPartCount: parts.length > 1 ? parts.length : opts.deliveryPartCount,
       };
       const details = opts.workDetails ? mattermostWorkDetailsProps(chunk) : undefined;
       const partProps = withMattermostDeliveryMarker(
@@ -754,7 +768,7 @@ export async function sendMessageMattermost(
           channelId,
           message: chunk,
           rootId: opts.replyToId,
-          fileIds: index === 0 ? fileIds : undefined,
+          fileIds,
           props: partProps,
           silent: opts.silent,
         },
@@ -768,7 +782,7 @@ export async function sendMessageMattermost(
         messageId: post.id,
         channelId,
         kind: resolveMattermostReceiptKind({
-          fileIds: index === 0 ? fileIds : undefined,
+          fileIds,
           buttons: index === 0 ? opts.buttons : undefined,
           props: index === 0 ? props : undefined,
         }),
@@ -801,7 +815,7 @@ export async function sendMessageMattermost(
     throw createChannelPartialDeliveryError(error, createAcceptedChannelDeliveryResult({
       results: results.map((result) => ({ receipt: result.receipt })),
       deliveryResults: partial ? [partial] : [],
-      kind: grouped ? "media" : resolveMattermostReceiptKind({ fileIds, buttons: opts.buttons, props }),
+      kind: grouped ? "media" : resolveMattermostReceiptKind({ fileIds: firstFileIds, buttons: opts.buttons, props }),
       ...(opts.replyToId ? { replyToId: opts.replyToId } : {}),
       content: [...results.map((result) => result.content), partial?.content].filter(Boolean).join("\n"),
     }));

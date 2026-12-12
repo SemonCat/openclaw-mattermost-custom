@@ -63,7 +63,6 @@ import {
   type ResolvedMattermostAccount,
 } from "./mattermost/accounts.js";
 import { normalizeMattermostEmojiName } from "./mattermost/emoji.js";
-import { assertMattermostAttachmentCount } from "./mattermost/attachment-limits.js";
 import { mattermostIngressIdentity } from "./mattermost/ingress-identity.js";
 import { stripMattermostLocalFileLinks } from "./mattermost/local-file-links.js";
 import { MATTERMOST_LEGACY_TEXT_LIMIT, resolveMattermostTextLimit } from "./mattermost/text-limits.js";
@@ -969,7 +968,6 @@ function resolveMattermostSendAttachmentMedia(params: Record<string, unknown>): 
       "Mattermost send attachments require media, mediaUrl, path, filePath, fileUrl, mediaUrls, or attachments[] with one of those fields; buffer/base64 payloads are not supported.",
     );
   }
-  assertMattermostAttachmentCount(attachmentMedia.mediaUrls);
   return attachmentMedia.mediaUrls;
 }
 
@@ -1049,7 +1047,6 @@ const mattermostOutbound: ChannelOutboundAdapter = {
       ...ctx.payload,
       mediaUrl: ctx.payload.mediaUrl ?? ctx.mediaUrl,
     }).map((url) => url.trim()).filter(Boolean);
-    assertMattermostAttachmentCount(mediaUrls);
     if (mediaUrls.length > 1 || buttons?.length || attachmentText !== undefined || questionId || forkRecap !== undefined) {
       const mediaUrl = mediaUrls[0];
       const result = await (

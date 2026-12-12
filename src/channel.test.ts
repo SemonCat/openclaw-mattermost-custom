@@ -1013,14 +1013,7 @@ describe("mattermostPlugin", () => {
       expect(options.attachmentText).toBe("native attachment");
     });
 
-    it.each([
-      ["buffer attachments", { buffer: "cmVwb3J0" }, "buffer/base64 payloads"],
-      [
-        "too many attachments",
-        { mediaUrls: Array.from({ length: 11 }, (_, i) => `https://example.com/${i}.png`) },
-        "at most 10 attachments",
-      ],
-    ])("rejects unsupported %s before provider dispatch", async (_label, extraParams, error) => {
+    it("rejects unsupported buffer attachments before provider dispatch", async () => {
       const prepareSendPayload = mattermostPlugin.actions?.prepareSendPayload;
       if (!prepareSendPayload) {
         throw new Error("mattermost actions.prepareSendPayload missing");
@@ -1029,12 +1022,12 @@ describe("mattermostPlugin", () => {
       await expect(async () =>
         prepareSendPayload({
           ctx: createMattermostActionContext({
-            params: { to: "channel:CHAN1", message: "report", ...extraParams },
+            params: { to: "channel:CHAN1", message: "report", buffer: "cmVwb3J0" },
           }),
           to: "channel:CHAN1",
           payload: { text: "report" },
         }),
-      ).rejects.toThrow(error);
+      ).rejects.toThrow("buffer/base64 payloads");
       expect(sendMessageMattermostMock).not.toHaveBeenCalled();
     });
 
