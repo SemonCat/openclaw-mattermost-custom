@@ -240,10 +240,12 @@ export function createMattermostDraftStream(params: {
     if (streamState.stopped && !streamState.final) {
       return false;
     }
+    let editingKnownPost = false;
     try {
       await promoteSilentAssistantPreview(target, normalized);
       if (normalized === target.lastSentText) return true;
       if (target.postId) {
+        editingKnownPost = true;
         const updated = await updateMattermostPostMessageWithReadback(
           params.client,
           target.postId,
@@ -261,11 +263,13 @@ export function createMattermostDraftStream(params: {
       updateCompanion(target);
       return true;
     } catch (err) {
-      // Stop immediately so a discarded background failure cannot queue a second visible post.
-      streamState.stopped = true;
       const acceptedDeliveryError = isChannelPartialDeliveryError(err)
         ? toErrorObject(err, "Mattermost accepted delivery failed")
         : undefined;
+      if (!editingKnownPost || acceptedDeliveryError) {
+        // A failed create may already be visible. Stop before another create can be queued.
+        streamState.stopped = true;
+      }
       if (acceptedDeliveryError) {
         // Warning handlers can synchronously re-enter finalization; retain the failure first.
         terminalAcceptedDeliveryError = acceptedDeliveryError;
@@ -276,7 +280,9 @@ export function createMattermostDraftStream(params: {
       if (acceptedDeliveryError) {
         throw acceptedDeliveryError;
       }
-      return false;
+      // Consume the failed edit without changing lastSentText. A newer update can use the
+      // same post, and the loop will not replay this failed text when the stream stops.
+      return editingKnownPost;
     }
   };
 

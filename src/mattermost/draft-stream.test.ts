@@ -608,6 +608,40 @@ describe("createMattermostDraftStream", () => {
     expect(calls[2]?.path).toBe("/posts/post-1");
     expect(calls[2]?.init?.method).toBeUndefined();
   });
+
+  it("publishes newer preview text to the same post after a failed edit", async () => {
+    const editStarted = createDeferred();
+    const releaseEdit = createDeferred();
+    const warn = vi.fn();
+    const { requestMock, stream } = createDraftStreamFixture({
+      initialPost: { id: "preview-1", message: "Working..." },
+      warn,
+    });
+    requestMock.mockImplementationOnce(async () => {
+      editStarted.resolve();
+      await releaseEdit.promise;
+      throw new Error("edit failed");
+    });
+    requestMock.mockResolvedValueOnce({ id: "preview-1", message: "Working..." });
+
+    stream.update("First edit");
+    const flush = stream.flush();
+    await editStarted.promise;
+    stream.update("Newer edit");
+    releaseEdit.resolve();
+    await flush;
+    await vi.waitFor(() => expect(requestMock).toHaveBeenCalledTimes(3));
+
+    expect(requestMock.mock.calls.map(([path]) => path)).toEqual([
+      "/posts/preview-1/patch",
+      "/posts/preview-1",
+      "/posts/preview-1/patch",
+    ]);
+    expect(parseRequestJson(requestMock.mock.calls[2]?.[1]).message).toBe("Newer edit");
+    expect(stream.postId()).toBe("preview-1");
+    expect(warn).toHaveBeenCalledOnce();
+    await stream.stop();
+  });
 });
 
 describe("createMattermostDraftStream forceNewMessage", () => {

@@ -9,6 +9,10 @@ import {
 } from "openclaw/plugin-sdk/channel-inbound-debounce";
 import { createMessageReceiptFromOutboundResults } from "openclaw/plugin-sdk/channel-outbound";
 import {
+  hasControlCommand,
+  shouldComputeCommandAuthorized,
+} from "openclaw/plugin-sdk/command-auth-native";
+import {
   clearRuntimeConfigSnapshot,
   setRuntimeConfigSnapshot,
 } from "openclaw/plugin-sdk/runtime-config-snapshot";
@@ -3308,7 +3312,7 @@ describe("mattermost inbound user posts", () => {
     expect(ctx?.Body).not.toContain("system text");
   });
 
-  it("flushes pending group text before authorizing a bare abort without a mention", async () => {
+  it("flushes unmentioned group text before /stop and leaves plain stop words as chat", async () => {
     const socket = new FakeWebSocket();
     const abortController = new AbortController();
     mockState.abortController = abortController;
@@ -3326,12 +3330,11 @@ describe("mattermost inbound user posts", () => {
         },
       },
     };
-    const isBareAbort = (text?: string) => ["abort", "stop"].includes(text?.trim() ?? "");
     const runtimeCore = createRuntimeCore(mentionConfig, undefined, {
       inboundDebounceMs: 60_000,
       createInboundDebouncer,
-      isControlCommandMessage: isBareAbort,
-      shouldComputeCommandAuthorized: isBareAbort,
+      isControlCommandMessage: (text) => hasControlCommand(text, mentionConfig),
+      shouldComputeCommandAuthorized: (text) => shouldComputeCommandAuthorized(text, mentionConfig),
       shouldHandleTextCommands: () => true,
       textHasControlCommand: () => false,
     });
@@ -3371,6 +3374,11 @@ describe("mattermost inbound user posts", () => {
     });
     expect(mockState.dispatchInboundMessage).not.toHaveBeenCalled();
 
+    for (const word of ["abort", "stop"]) {
+      await emitMattermostChannelPost(socket, { id: `post-plain-${word}`, message: word });
+      expect(mockState.dispatchInboundMessage).not.toHaveBeenCalled();
+    }
+
     await socket.emitMessage({
       event: "posted",
       data: {
@@ -3382,8 +3390,8 @@ describe("mattermost inbound user posts", () => {
           id: "post-abort",
           channel_id: "chan-1",
           user_id: "user-1",
-          message: "abort",
-          create_at: 1_714_000_000_100,
+          message: "/stop",
+          create_at: 1_714_000_000_300,
         }),
       },
       broadcast: {
@@ -3396,7 +3404,7 @@ describe("mattermost inbound user posts", () => {
 
     expect(mockState.dispatchInboundMessage).toHaveBeenCalledTimes(1);
     const ctx = mockState.dispatchInboundMessage.mock.calls.at(0)?.[0].ctx;
-    expect(ctx?.BodyForAgent).toBe("abort");
+    expect(ctx?.BodyForAgent).toBe("/stop");
     expect(ctx?.CommandAuthorized).toBe(true);
   });
 
