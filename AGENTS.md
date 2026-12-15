@@ -52,11 +52,15 @@ OpenClaw. Keep changes scoped to that plugin boundary.
 
 ## Delegated maintenance
 
-When using Herdr for this repository, reuse an existing running session with an
-exact matching checkout or focused workspace, and prefer its idle maintenance
-agent. Create a workspace in that same session only when reuse is impossible.
-Do not create a Ruby-only session for ordinary maintenance, and never stop or
-delete a reused user-visible session.
+Use the existing Herdr Mattermost workspace at
+`~/Documents/Code/Personal/openclaw-mattermost-custom` for Mattermost ports and
+release adaptations. Change branches in that checkout in place. Do not create
+version-specific directories or sibling worktrees for this work.
+
+For other maintenance, prefer the idle maintenance agent in an existing Herdr
+session with an exact matching checkout or focused workspace. Create a workspace
+in that session only when reuse is impossible. Do not create a Ruby-only session
+for ordinary maintenance, and never stop or delete a reused user-visible session.
 
 Delegate OpenClaw core changes to the existing Herdr OpenClaw workspace at
 `~/Documents/Code/Personal/openclaw`, not the live Gateway runtime checkout.
@@ -127,9 +131,9 @@ target changes, align the working branch name with the new version without
 overwriting an existing branch. Before an authorized push, verify the local and
 remote branch names both match the SDK version targeted by the adaptation.
 
-Finish each upgrade by switching the primary `openclaw-mattermost-custom`
-checkout to `adapt/v<target-version>`. Verify its branch, HEAD, and upstream
-match the release branch, commit, and remote tracking ref.
+Finish each upgrade with the primary checkout on `adapt/v<target-version>`.
+Verify its branch, HEAD, and upstream match the release branch, commit, and
+remote tracking ref.
 
 Incident: `07deb1c9c6367` was pushed on `adapt/v2026.11.13` while the primary
 checkout remained on `adapt/v2026.11.10`.
