@@ -1,4 +1,5 @@
 // Mattermost plugin module dynamically enumerates OpenClaw's native command set for Mattermost.
+import { mergeNativeCommandSpecs } from "openclaw/plugin-sdk/native-command-registry";
 import {
   listNativeCommandSpecsForConfig,
   listProviderPluginCommandSpecs,
@@ -143,10 +144,14 @@ export async function buildMattermostNativeCommandSpecs(params: {
   nativeSkills: boolean;
   runtime: RuntimeEnv;
 }): Promise<MattermostCommandSpec[]> {
+  const skillNames = new Set<string>();
   let skillCommands: Awaited<ReturnType<typeof prepareSkillCommandsForAgents>> | undefined;
   if (params.nativeSkills) {
     try {
-      skillCommands = await prepareSkillCommandsForAgents({ cfg: params.cfg });
+      skillCommands = await prepareSkillCommandsForAgents({
+        cfg: params.cfg,
+        collectReservedNames: skillNames,
+      });
     } catch (err) {
       params.runtime.error?.(`mattermost: failed to list skill commands: ${String(err)}`);
     }
@@ -157,38 +162,22 @@ export async function buildMattermostNativeCommandSpecs(params: {
     provider: MATTERMOST_PROVIDER,
   });
 
-  const seenNames = new Set<string>();
-  const specs: MattermostCommandSpec[] = [];
-  for (const spec of coreAndSkillSpecs) {
-    const name = spec.name.trim();
-    if (!name || seenNames.has(name)) {
-      continue;
-    }
-    seenNames.add(name);
-    specs.push(
-      toMattermostCommandSpec({
-        name,
-        description: spec.description,
-        autoCompleteHint:
-          name === "fork" ? "[--channel ~channel] [title]" : formatAutoCompleteHint(spec.args),
-      }),
-    );
-  }
-
-  for (const pluginSpec of listProviderPluginCommandSpecs(MATTERMOST_PROVIDER)) {
-    const name = pluginSpec.name.trim();
-    if (!name) {
-      continue;
-    }
-    if (seenNames.has(name)) {
+  const specs = mergeNativeCommandSpecs({
+    primary: coreAndSkillSpecs,
+    secondary: listProviderPluginCommandSpecs(MATTERMOST_PROVIDER),
+    reservedSecondaryNames: skillNames,
+    onCollision: (name) =>
       params.runtime.log?.(
-        `mattermost: plugin command /${name} collides with a core or skill command; keeping the built-in`,
-      );
-      continue;
-    }
-    seenNames.add(name);
-    specs.push(toMattermostCommandSpec({ name, description: pluginSpec.description }));
-  }
-
-  return specs;
+        `mattermost: plugin command /${name} collides with a core or skill command; skipping plugin command`,
+      ),
+  });
+  return specs.map((spec) => {
+    const name = spec.name.trim();
+    return toMattermostCommandSpec({
+      name,
+      description: spec.description,
+      autoCompleteHint:
+        name === "fork" ? "[--channel ~channel] [title]" : formatAutoCompleteHint(spec.args),
+    });
+  });
 }

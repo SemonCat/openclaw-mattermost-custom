@@ -37,11 +37,11 @@ self-contained plugin artifact, then install that artifact into OpenClaw's
 managed plugin directory:
 
 ```bash
-mkdir -p .artifacts/releases/adapt-2026.12.10
+mkdir -p .artifacts/releases/adapt-2026.12.11
 npm run build
-npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.10
+npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.11
 openclaw plugins install \
-  ./.artifacts/releases/adapt-2026.12.10/openclaw-mattermost-custom-2026.12.10.tgz --force
+  ./.artifacts/releases/adapt-2026.12.11/openclaw-mattermost-custom-2026.12.11.tgz --force
 ```
 
 Do not use `plugins install --link` or add this source checkout to
@@ -77,6 +77,9 @@ Compared with the official plugin, this build preserves:
 - Model-facing hints for the active text limit and implemented interactive
   controls.
 - Dynamic native slash commands from core, skills, and installed plugins.
+- With `commands.nativeSkills` set to `true`, shared slash menus reserve
+  shortcuts that map to different skills on different agents, so a plugin
+  cannot claim an ambiguous skill name.
 - `/channel_model` for reading, setting, or resetting a channel-scoped default
   model while keeping a managed model label in the Mattermost channel header.
 - Root-first slash-command names with deterministic `oc_` conflict fallbacks.
@@ -111,7 +114,7 @@ Compared with the official plugin, this build preserves:
 - Channel/sender tool policies through the published host's shared policy pipeline.
 - Ordered attachment delivery across posts of up to ten files, including ordinary inbound replies.
 
-This artifact targets the published OpenClaw `2026.12.10` SDK and requires an
+This artifact targets the published OpenClaw `2026.12.11` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.12.1`; this does
 not establish the runtime version of an installed Gateway.
@@ -1221,8 +1224,8 @@ The package build bundles plugin-owned TypeScript only. OpenClaw Plugin SDK,
 the plugin's declared runtime dependencies. This keeps OpenClaw core code and
 state migrations out of the plugin artifact.
 
-This release targets the published OpenClaw `2026.12.10` SDK and requires host
-and plugin API `>=2026.12.10`. Earlier hosts are not covered by this build's
+This release targets the published OpenClaw `2026.12.11` SDK and requires host
+and plugin API `>=2026.12.11`. Earlier hosts are not covered by this build's
 compatibility checks. The build verifies every emitted SDK subpath and named
 binding against the exact dev dependency in this checkout's `node_modules`;
 linked host checkouts and Gateway host overrides are not used.
@@ -1244,7 +1247,13 @@ changes in this repo's `src/`. Recheck the downstream command, callback,
 reaction, and trigger-cap behavior when upstream touches the corresponding
 files.
 
-### OpenClaw 2026.12.10 adaptation
+### OpenClaw 2026.12.11 adaptation
+
+The standalone plugin targets the published `openclaw@2026.12.11` SDK.
+The [12.11 upstream review](docs/upstream-2026.12.11.md) covers shared skill
+shortcuts, changes in other channels and the SDK exports used by task cards.
+
+### Previous OpenClaw 2026.12.10 adaptation
 
 This release builds against the exact published SDK for `v2026.12.10`
 (`0f68edcaed4adacaf1ce2df4d887bf603949b664`). The bundled Mattermost update

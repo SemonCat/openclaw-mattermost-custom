@@ -256,6 +256,24 @@ describe("buildMattermostNativeCommandSpecs", () => {
     );
   });
 
+  it("keeps a shortcut shared by different agent skills out of plugin commands", async () => {
+    mockState.prepareSkillCommandsForAgents.mockImplementationOnce(({ collectReservedNames }) => {
+      collectReservedNames?.add("code_review");
+      return [];
+    });
+    mockState.listNativeCommandSpecsForConfig.mockReturnValue([]);
+    mockState.listProviderPluginCommandSpecs.mockReturnValue([
+      { name: "Code_Review", description: "Plugin review.", acceptsArgs: false },
+      { name: "deploy", description: "Deploy.", acceptsArgs: false },
+    ]);
+
+    const specs = await buildMattermostNativeCommandSpecs({
+      cfg: {}, nativeSkills: true, runtime: testRuntime(),
+    });
+
+    expect(specs.map((spec) => spec.trigger)).toEqual(["deploy"]);
+  });
+
   it("waits for prepared remote skills before building the native catalog", async () => {
     const skills = [{ name: "review_code", skillName: "code-review" }];
     let release!: (value: typeof skills) => void;
