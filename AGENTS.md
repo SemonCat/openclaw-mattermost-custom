@@ -131,9 +131,16 @@ target changes, align the working branch name with the new version without
 overwriting an existing branch. Before an authorized push, verify the local and
 remote branch names both match the SDK version targeted by the adaptation.
 
+Before switching branches for an adaptation, review staged, unstaged, and
+untracked changes. Test and commit related changes that are ready to land.
+Preserve unrelated changes separately from the adaptation commits.
+
 Finish each upgrade with the primary checkout on `adapt/v<target-version>`.
 Verify its branch, HEAD, and upstream match the release branch, commit, and
-remote tracking ref.
+remote tracking ref. Retain only the primary checkout and the previous
+release's worktree. Before removing older worktrees, check for active use and
+deployment or rollback references. Preserve local changes, artifacts needed for
+rollback, and the Git refs or source records needed to restore them.
 
 Incident: `07deb1c9c6367` was pushed on `adapt/v2026.11.13` while the primary
 checkout remained on `adapt/v2026.11.10`.
