@@ -1137,7 +1137,7 @@ export async function dispatchMattermostInboundTurn(
                 onPreparedAgentRunStart: ({ runId, transcriptStart }) => {
                   hasStartedWork = true;
                   reactions.noteRunStart(runId);
-                  if (!initialRunId && !restartTask) finishPreviousTracking?.();
+                  if (!initialRunId && !restartTask) finishPreviousTracking?.(runId);
                   if (!initialRunId && restartTask) {
                     taskProgressCard.adoptRestartTask(restartTask);
                   }

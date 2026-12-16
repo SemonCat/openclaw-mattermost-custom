@@ -51,6 +51,7 @@ describe("Mattermost restart recovery progress", () => {
     { status: "cancelled", fence: "account" },
     { status: "cancelled", fence: "thread" },
     { status: "cancelled", fence: "human input" },
+    { status: "in_progress", fence: "steer to another run" },
     { status: "in_progress", fence: "different incarnation" },
   ] as const)(
     "reattaches the $status card after restart with route=$route, tool=$tool and fence=$fence",
@@ -141,8 +142,13 @@ describe("Mattermost restart recovery progress", () => {
         lifecycle({ phase: "end", stopReason: "stop", executionSettled: true });
         expect(request.mock.calls.filter(([, init]) => init?.method === "PUT")).toHaveLength(0);
         if (fence === "human input") transcript(14, { role: "user", content: "A new request" });
+        if (fence === "steer to another run") {
+          transcript(14, { role: "user", provenance: { kind: "internal_system", sourceTool: "restart" },
+            __openclaw: { steerTargetRunId: "another-run" } });
+        }
         if (fence === "different incarnation") {
-          transcript(14, { role: "user" }, undefined, { ...target, sessionId: "new-incarnation" });
+          transcript(14, { role: "user", __openclaw: { steerTargetRunId: runId } },
+            undefined, { ...target, sessionId: "new-incarnation" });
         }
         page.resolve({ order: [decoy.id, card.id], posts: { [decoy.id]: decoy, [card.id]: card } });
         if (fence) {

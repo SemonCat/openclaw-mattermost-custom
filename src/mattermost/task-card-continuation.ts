@@ -504,8 +504,16 @@ export function createMattermostTaskCardContinuation(params: {
     const message = record(update.message);
     if (owner.input?.restart) {
       if (message?.role === "user") {
+        const steerTargetRunId = record(message.__openclaw)?.steerTargetRunId;
+        if (typeof update.messageSeq === "number" && typeof steerTargetRunId === "string" &&
+            steerTargetRunId === owner.input.candidateRunId) {
+          // Core stamps accepted steering on the committed row. The original
+          // restart input still anchors this run's plan and terminal updates.
+          return;
+        }
         const provenance = record(message.provenance);
-        if (provenance?.kind === "internal_system" && provenance.sourceTool === "restart" &&
+        if (steerTargetRunId === undefined &&
+            provenance?.kind === "internal_system" && provenance.sourceTool === "restart" &&
             typeof update.messageSeq === "number" &&
             (owner.input.seq === -1 || update.messageSeq === owner.input.seq)) {
           owner.input.seq = update.messageSeq;
@@ -634,10 +642,15 @@ export function createMattermostTaskCardContinuation(params: {
     retireSession: (sessionKey: string) => {
       const owner = owners.get(sessionKey);
       if (!owner) return;
-      if (owner.active) fenceInput(owner, true);
-      if (owner.active) return;
-      return () => {
+      // Mattermost ingress can steer into a recovered run. Keep its card
+      // writable until Core starts a distinct run or commits unrelated input.
+      if (owner.active && !owner.input?.restart) {
+        fenceInput(owner, true);
+        if (owner.active) return;
+      }
+      return (nextRunId: string) => {
         if (owners.get(sessionKey) !== owner) return;
+        if (owner.input?.restart && owner.input.candidateRunId === nextRunId) return;
         retire(owner);
         owner.trackingEnded = true;
         if (owner.ready) void owner.card.finishTracking(() => !stopped);

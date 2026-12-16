@@ -565,7 +565,7 @@ describe("continuation ownership and terminal fences", () => {
     try {
       const finishPreviousTracking = f.bridge.retireSession(target.sessionKey);
       expect(finishPreviousTracking).toBeTypeOf("function");
-      finishPreviousTracking?.();
+      finishPreviousTracking?.("fresh-run");
       await drain();
       expect(f.message()).toContain("Task progress · In progress");
 

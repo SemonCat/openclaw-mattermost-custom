@@ -26,6 +26,7 @@ import { createMattermostIngressMonitor } from "./monitor-ingress.js";
 import { dispatchMattermostInboundTurn } from "./monitor-turn.js";
 import { setInteractionSecret } from "./interactions.js";
 import { createMattermostReactionLifecycleStore } from "./monitor-turn-reactions.js";
+import { attachMattermostRestartRecoveryProgress } from "./restart-recovery-progress.js";
 import { createMattermostTaskCardContinuation } from "./task-card-continuation.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
 import type { OpenClawConfig } from "./runtime-api.js";
@@ -96,7 +97,7 @@ function fixture(
       const id = path.split("/")[2]!;
       if (path.split("?")[0]?.endsWith("/thread")) {
         const query = new URL(path, "https://mattermost.example.invalid").searchParams;
-        const before = Number(query.get("fromCreateAt"));
+        const before = query.has("fromCreateAt") ? Number(query.get("fromCreateAt")) : Infinity;
         const limit = Number(query.get("perPage"));
         const replies = [...posts.values()]
           .filter((post) => post.root_id === id && (post.create_at ?? 0) < before)
@@ -1689,6 +1690,95 @@ describe("Mattermost monitor streaming boundaries", () => {
       expect.objectContaining({ path: "/posts/post-2" }),
     ]);
   });
+
+  it.each(["same-run steer", "new run"] as const)(
+    "routes a %s without losing the recovered task card",
+    async (admission) => {
+      const f = fixture("off");
+      const inbound = seedRestartCancelledCard(f);
+      const requester = { postId: "original-input", senderId: "user-1" };
+      Object.assign(f.posts.get("original-card")!.props!.openclaw_mattermost!, { requester });
+      const target = { agentId: "main", sessionId: "test-session",
+        sessionKey: "agent:main:mattermost:channel:channel-1:thread:thread-1" };
+      type Events = MattermostMonitorContext["core"]["events"];
+      const agents = new Set<Parameters<Events["onAgentEvent"]>[0]>();
+      const transcripts = new Set<Parameters<Events["onSessionTranscriptUpdate"]>[0]>();
+      const events: Events = {
+        onAgentEvent: (listener) => { agents.add(listener); return () => { agents.delete(listener); }; },
+        onSessionTranscriptUpdate: (listener) => {
+          transcripts.add(listener);
+          return () => { transcripts.delete(listener); };
+        },
+      };
+      f.monitor.core.events = events;
+      const continuation = createMattermostTaskCardContinuation({ events, log: vi.fn() });
+      f.monitor.taskCardContinuation = continuation;
+      const recovery = attachMattermostRestartRecoveryProgress(f.monitor);
+      const runId = "recovered-run";
+      const emit = (event: Partial<Parameters<Events["onAgentEvent"]>[0]>) => {
+        for (const listener of agents) {
+          listener({ ...target, runId, stream: "lifecycle", seq: 1, ts: 1, data: {}, ...event });
+        }
+      };
+      const commit = (messageSeq: number, message: unknown, terminalRunId?: string) => {
+        for (const listener of transcripts) {
+          listener({ target, messageSeq, message, runId: terminalRunId });
+        }
+      };
+      const provenance = { kind: "internal_system", sourceTool: "restart" };
+      const labels = ["Inspect", "Reproduce", "Fix", "Verify"];
+      const plan = (completed: number) => labels.map((step, index) => ({
+        step, status: index < completed ? "completed" : index === completed ? "in_progress" : "pending",
+      }));
+      const updatePlan = (completed: number) => {
+        emit({ stream: "plan", seq: completed + 2, data: {
+          phase: "update", source: "openclaw", steps: plan(completed),
+        } });
+      };
+      const patches = () => f.calls.filter(({ method, path }) =>
+        method === "PUT" && path === "/posts/original-card/patch"
+      ).map(({ body }) => (body.props as Record<string, unknown>).openclaw_task_progress);
+      try {
+        emit({ data: { phase: "start" }, restartChannelSource: {
+          channel: "mattermost", accountId: "default", to: "channel:channel-1",
+          threadId: "thread-1", messageId: requester.postId, senderId: requester.senderId,
+        } });
+        commit(10, { role: "user", provenance });
+        updatePlan(2);
+        await vi.waitFor(() => expect(patches()).toEqual([
+          expect.objectContaining({ status: "in_progress", steps: plan(2) }),
+        ]));
+
+        await f.run(async ({ replyOptions }) => {
+          if (admission === "new run") {
+            replyOptions?.onPreparedAgentRunStart?.({ runId: "independent-run", transcriptStart: null });
+          } else {
+            commit(11, { role: "user", provenance, __openclaw: {
+              steerTargetRunId: runId, transport: { channel: "mattermost", messageId: inbound.id },
+            } });
+          }
+        }, undefined, inbound);
+        updatePlan(3);
+        updatePlan(4);
+        commit(12, { role: "assistant", __openclaw: { runId }, stopReason: "stop" }, runId);
+        emit({ data: { phase: "end", stopReason: "stop", executionSettled: true } });
+
+        const expected = admission === "same-run steer" ? [
+          { status: "in_progress", steps: plan(3) },
+          { status: "in_progress", steps: plan(4) },
+          { status: "completed", steps: plan(4) },
+        ] : [{ status: "incomplete", steps: plan(2) }];
+        await vi.waitFor(() => expect(patches()).toEqual([
+          expect.objectContaining({ status: "in_progress", steps: plan(2) }),
+          ...expected.map((snapshot) => expect.objectContaining(snapshot)),
+        ]));
+        expect(f.calls.filter(({ method, path }) => method === "POST" && path.startsWith("/posts"))).toEqual([]);
+      } finally {
+        await recovery.stop();
+        continuation.stop();
+      }
+    },
+  );
 
   it.each([false, true])("updates the same restart-cancelled post with resumed plan, subagent and terminal status (recorded requester: %s)", async (hasBinding) => {
     vi.useFakeTimers();
