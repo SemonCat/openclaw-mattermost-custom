@@ -19,6 +19,8 @@ import { sendMessageMattermost } from "./send.js";
 import { MATTERMOST_LEGACY_TEXT_LIMIT } from "./text-limits.js";
 
 const channelId = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+const botId = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
+const recipientId = "cccccccccccccccccccccccccc";
 const rootId = "rrrrrrrrrrrrrrrrrrrrrrrrrr";
 const quotedPostId = "qqqqqqqqqqqqqqqqqqqqqqqqqq";
 const fileId = (n: number) => String(n).padStart(26, "f");
@@ -32,6 +34,7 @@ type FixtureOptions = {
   textLimit?: number;
   chunkMode?: "length" | "newline";
   quotedPost?: Record<string, unknown>;
+  postResponse?: Record<string, unknown>;
   afterUpload?: (count: number) => void;
   afterPost?: (count: number) => void;
 };
@@ -62,6 +65,11 @@ async function fixture(
       if (request.url === `/api/v4/posts/${quotedPostId}` && request.method === "GET") {
         status = 200;
         result = { id: quotedPostId, channel_id: channelId, root_id: rootId, ...options.quotedPost };
+      } else if (request.url === "/api/v4/users/me") {
+        status = 200;
+        result = { id: botId, username: "fixture-bot" };
+      } else if (request.url === "/api/v4/channels/direct") {
+        result = { id: channelId, type: "D" };
       } else if (request.url === "/api/v4/files") {
         uploads++;
         status = uploads === options.uploadFailure ? 500 : 201;
@@ -71,7 +79,7 @@ async function fixture(
         posts++;
         status = posts === options.postFailure ? 500 : 201;
         result = posts === options.missingId ? {} : {
-          id: `post-${posts}`, channel_id: channelId, ...JSON.parse(body),
+          id: `post-${posts}`, channel_id: channelId, ...JSON.parse(body), ...options.postResponse,
         };
         options.afterPost?.(posts);
       }
@@ -120,6 +128,73 @@ async function fixture(
     await rm(directory, { recursive: true, force: true });
   }
 }
+
+describe("Mattermost scheduled delivery receipts", () => {
+  it.each([`channel:${channelId}`, `user:${recipientId}`])(
+    "reports the confirmed route for %s",
+    async (to) => {
+      await fixture({}, async ({ cfg, requests }) => {
+        const onDeliveryResult = vi.fn();
+        const result = await mattermostPlugin.message!.send!.text!({
+          cfg,
+          to,
+          text: "scheduled report",
+          threadId: rootId,
+          onDeliveryResult,
+        });
+        const source = {
+          channel: "mattermost",
+          messageId: "post-1",
+          target: { kind: "conversation", id: to },
+          meta: { mattermostChannelId: channelId },
+        };
+        const expected = {
+          messageId: "post-1",
+          target: source.target,
+          receipt: {
+            platformMessageIds: ["post-1"],
+            parts: [{ replyToId: rootId, raw: source }],
+            raw: [source],
+          },
+        };
+        expect(onDeliveryResult).toHaveBeenCalledTimes(1);
+        expect(onDeliveryResult.mock.calls[0]?.[0]).toMatchObject(expected);
+        expect(result).toMatchObject(expected);
+        expect(result.receipt.raw).toEqual([source]);
+        expect(requests.filter(({ path }) => path === "/api/v4/posts")).toEqual([
+          {
+            path: "/api/v4/posts",
+            method: "POST",
+            body: JSON.stringify({
+              channel_id: channelId,
+              message: "scheduled report",
+              root_id: rootId,
+            }),
+          },
+        ]);
+      });
+    },
+  );
+
+  it.each([
+    { missingId: 1 },
+    { postResponse: { channel_id: recipientId } },
+    { postResponse: { root_id: "" } },
+  ])("preserves uncertainty after an accepted response with %j", async (options) => {
+    await fixture(options, async ({ cfg, requests }) => {
+      const onDeliveryResult = vi.fn();
+      await expect(mattermostPlugin.message!.send!.text!({
+        cfg,
+        to: `channel:${channelId}`,
+        text: "scheduled report",
+        threadId: rootId,
+        onDeliveryResult,
+      })).rejects.toMatchObject({ deliveryResult: { messageIds: [], visibleReplySent: true } });
+      expect(onDeliveryResult).not.toHaveBeenCalled();
+      expect(requests.filter(({ path }) => path === "/api/v4/posts")).toHaveLength(1);
+    });
+  });
+});
 
 async function prepareAndSend(f: Parameters<Parameters<typeof fixture>[1]>[0], extra = {}) {
   const payload = await mattermostPlugin.actions!.prepareSendPayload!({

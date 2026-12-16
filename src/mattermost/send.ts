@@ -106,6 +106,8 @@ type MattermostSendOpts = Pick<
   onDmChannelResolution?: (resolution: PromiseLike<unknown>) => void;
   /** Report the provider-finalized send before later fallible bookkeeping. */
   onDeliveryResult?: (result: MattermostSendResult) => Promise<void> | void;
+  /** Use the selected delivery route as placement evidence for the typed message adapter. */
+  reportDeliveryRoute?: true;
   /** Opaque host-owned durable intent id used only to derive provider-side markers. */
   deliveryQueueId?: string;
   /** Stable platform-send position within one durable text payload. */
@@ -155,22 +157,34 @@ function cacheOutboundEntry<K, V>(cache: Map<K, V>, key: K, value: V, maxEntries
 
 const getCore = () => getMattermostRuntime();
 
+function createMattermostReceiptSource(params: {
+  messageId: string;
+  channelId: string;
+  to?: string;
+}) {
+  return {
+    channel: "mattermost",
+    messageId: params.messageId,
+    ...(params.to === undefined
+      ? { channelId: params.channelId }
+      : {
+          target: { kind: "conversation" as const, id: params.to },
+          meta: { mattermostChannelId: params.channelId },
+        }),
+  };
+}
+
 function createMattermostSendReceipt(params: {
   messageId: string;
   channelId: string;
+  to?: string;
   kind: MessageReceiptPartKind;
   replyToId?: string;
 }): MessageReceipt {
   return createMessageReceiptFromOutboundResults({
     kind: params.kind,
     ...(params.replyToId ? { replyToId: params.replyToId } : {}),
-    results: [
-      {
-        channel: "mattermost",
-        messageId: params.messageId,
-        channelId: params.channelId,
-      },
-    ],
+    results: [createMattermostReceiptSource(params)],
   });
 }
 
@@ -778,9 +792,23 @@ export async function sendMessageMattermost(
         warn: (warning) => logger.warn?.(warning),
       });
       const post = created.post;
+      if (opts.reportDeliveryRoute) {
+        const postedChannelId = normalizeOptionalString(post.channel_id);
+        const wrongChannel = postedChannelId !== undefined && postedChannelId !== channelId;
+        const wrongThread =
+          typeof post.root_id === "string" &&
+          normalizeOptionalString(post.root_id) !== normalizeOptionalString(opts.replyToId);
+        if (wrongChannel || wrongThread) {
+          throw createChannelPartialDeliveryError(
+            new Error("Mattermost post creation response reported a different channel or thread"),
+            { messageIds: [], visibleReplySent: true },
+          );
+        }
+      }
       const receipt = createMattermostSendReceipt({
         messageId: post.id,
         channelId,
+        to: opts.reportDeliveryRoute ? to.trim() : undefined,
         kind: resolveMattermostReceiptKind({
           fileIds,
           buttons: index === 0 ? opts.buttons : undefined,
@@ -845,15 +873,18 @@ function createMattermostReconciledReceipt(params: {
   posts: MattermostPost[];
   channelId: string;
   rootId?: string;
+  to: string;
 }): MessageReceipt {
   return createMessageReceiptFromOutboundResults({
     kind: "text",
     ...(params.rootId ? { replyToId: params.rootId } : {}),
-    results: params.posts.map((post) => ({
-      channel: "mattermost",
-      messageId: post.id,
-      channelId: params.channelId,
-    })),
+    results: params.posts.map((post) =>
+      createMattermostReceiptSource({
+        messageId: post.id,
+        channelId: params.channelId,
+        to: params.to,
+      }),
+    ),
   });
 }
 
@@ -949,6 +980,7 @@ export async function reconcileMattermostUnknownSend(
       posts: orderedPosts,
       channelId,
       rootId,
+      to: ctx.to.trim(),
     });
     return {
       status: "sent",

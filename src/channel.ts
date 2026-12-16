@@ -971,15 +971,27 @@ function resolveMattermostSendAttachmentMedia(params: Record<string, unknown>): 
   return attachmentMedia.mediaUrls;
 }
 
-type MattermostOutboundContext = Parameters<NonNullable<ChannelOutboundAdapter["sendText"]>>[0];
+type MattermostOutboundContext<Method extends "sendText" | "sendMedia" | "sendPayload"> =
+  Parameters<NonNullable<ChannelOutboundAdapter[Method]>>[0] & {
+    reportDeliveryRoute?: true;
+  };
 
 function toMattermostOutboundResult(result: MattermostSendResult) {
   const { channelId, ...delivery } = result;
-  return { ...delivery, target: { kind: "channel" as const, id: channelId } };
+  return {
+    ...delivery,
+    target: result.receipt?.parts[0]?.raw?.target ?? { kind: "channel" as const, id: channelId },
+  };
+}
+
+function withMattermostDeliveryRoute<Context extends MattermostOutboundContext<"sendText">, Result>(
+  send: ((ctx: Context) => Promise<Result>) | undefined,
+) {
+  return send && ((ctx: Context) => send({ ...ctx, reportDeliveryRoute: true }));
 }
 
 function createMattermostDeliveryProgressReporter(
-  onDeliveryResult: MattermostOutboundContext["onDeliveryResult"],
+  onDeliveryResult: MattermostOutboundContext<"sendText">["onDeliveryResult"],
 ) {
   return onDeliveryResult
     ? async (result: MattermostSendResult) => {
@@ -1036,7 +1048,7 @@ const mattermostOutbound: ChannelOutboundAdapter = {
         : {}),
     };
   },
-  sendPayload: async (ctx) => {
+  sendPayload: async (ctx: MattermostOutboundContext<"sendPayload">) => {
     const buttons = readMattermostPresentationButtons(ctx.payload);
     const questionId = questionGatewayRuntime.readAskUserQuestionId(ctx.payload);
     const mattermostData = readMattermostPayloadData(ctx.payload);
@@ -1071,6 +1083,7 @@ const mattermostOutbound: ChannelOutboundAdapter = {
         deliveryQueueId: ctx.deliveryQueueId,
         deliveryPartIndex: ctx.deliveryPartIndex,
         deliveryPartCount: ctx.deliveryPartCount,
+        ...(ctx.reportDeliveryRoute ? { reportDeliveryRoute: true } : {}),
         assertDirectAdapterHandoff: ctx.assertDirectAdapterHandoff,
         onPlatformSendDispatch: ctx.onPlatformSendDispatch,
         onDeliveryResult: createMattermostDeliveryProgressReporter(ctx.onDeliveryResult),
@@ -1105,10 +1118,11 @@ const mattermostOutbound: ChannelOutboundAdapter = {
       deliveryQueueId,
       deliveryPartIndex,
       deliveryPartCount,
+      reportDeliveryRoute,
       assertDirectAdapterHandoff,
       onPlatformSendDispatch,
       onDeliveryResult,
-    }) =>
+    }: MattermostOutboundContext<"sendText">) =>
       toMattermostOutboundResult(
         await (
           await loadMattermostChannelRuntime()
@@ -1123,6 +1137,7 @@ const mattermostOutbound: ChannelOutboundAdapter = {
             : {}),
           ...(assertDirectAdapterHandoff ? { assertDirectAdapterHandoff } : {}),
           ...(onPlatformSendDispatch ? { onPlatformSendDispatch } : {}),
+          ...(reportDeliveryRoute ? { reportDeliveryRoute: true } : {}),
           onDeliveryResult: createMattermostDeliveryProgressReporter(onDeliveryResult),
         }),
       ),
@@ -1142,10 +1157,11 @@ const mattermostOutbound: ChannelOutboundAdapter = {
       deliveryQueueId,
       deliveryPartIndex,
       deliveryPartCount,
+      reportDeliveryRoute,
       assertDirectAdapterHandoff,
       onPlatformSendDispatch,
       onDeliveryResult,
-    }) =>
+    }: MattermostOutboundContext<"sendMedia">) =>
       toMattermostOutboundResult(
         await (
           await loadMattermostChannelRuntime()
@@ -1157,6 +1173,7 @@ const mattermostOutbound: ChannelOutboundAdapter = {
           deliveryQueueId,
           deliveryPartIndex,
           deliveryPartCount,
+          ...(reportDeliveryRoute ? { reportDeliveryRoute: true } : {}),
           mediaUrl,
           mediaAccess,
           mediaLocalRoots: mediaLocalRoots ?? mediaAccess?.localRoots,
@@ -1174,7 +1191,13 @@ const mattermostOutbound: ChannelOutboundAdapter = {
 
 const mattermostMessageAdapterBase = createChannelMessageAdapterFromOutbound({
   id: "mattermost",
-  outbound: mattermostOutbound,
+  // Core confirms typed sends against the selected route, including user: destinations.
+  outbound: {
+    ...mattermostOutbound,
+    sendText: withMattermostDeliveryRoute(mattermostOutbound.sendText),
+    sendMedia: withMattermostDeliveryRoute(mattermostOutbound.sendMedia),
+    sendPayload: withMattermostDeliveryRoute(mattermostOutbound.sendPayload),
+  },
   live: {
     capabilities: {
       draftPreview: true,

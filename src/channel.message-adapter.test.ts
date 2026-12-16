@@ -116,6 +116,7 @@ describe("mattermost channel message adapter", () => {
         mediaLocalRoots: undefined,
         mediaReadFile: undefined,
         replyToId: undefined,
+        reportDeliveryRoute: true,
         buttons: [[{ text: "Open", callback_data: "open" }]],
       });
       expect(result.receipt.platformMessageIds).toEqual(["post-1"]);
@@ -164,6 +165,7 @@ describe("mattermost channel message adapter", () => {
       cfg: {},
       accountId: "default",
       replyToId: undefined,
+      reportDeliveryRoute: true,
     });
     expect(result.receipt.platformMessageIds).toEqual(["post-1"]);
     expect(result.receipt.parts[0]?.kind).toBe("text");
@@ -193,6 +195,7 @@ describe("mattermost channel message adapter", () => {
         deliveryQueueId: "queue-1",
         deliveryPartIndex: 1,
         deliveryPartCount: 2,
+        reportDeliveryRoute: true,
         assertDirectAdapterHandoff,
         onPlatformSendDispatch,
       }),
@@ -217,6 +220,7 @@ describe("mattermost channel message adapter", () => {
       mediaUrl: "https://example.com/a.png",
       mediaLocalRoots: ["/tmp/media"],
       replyToId: undefined,
+      reportDeliveryRoute: true,
     });
     expect(result.receipt.parts[0]?.kind).toBe("media");
   });
@@ -236,6 +240,7 @@ describe("mattermost channel message adapter", () => {
       cfg: {},
       accountId: "default",
       replyToId: "thread-1",
+      reportDeliveryRoute: true,
     });
     expect(result.receipt.threadId).toBe("thread-1");
   });
@@ -256,6 +261,7 @@ describe("mattermost channel message adapter", () => {
       cfg: {},
       accountId: "default",
       replyToId: "post-parent-1",
+      reportDeliveryRoute: true,
     });
     expect(result.receipt.replyToId).toBe("post-parent-1");
   });
