@@ -1720,12 +1720,12 @@ describe("Mattermost monitor streaming boundaries", () => {
           listener({ ...target, runId, stream: "lifecycle", seq: 1, ts: 1, data: {}, ...event });
         }
       };
-      const commit = (messageSeq: number, message: unknown, terminalRunId?: string) => {
+      const commit = (messageSeq: number, message: unknown, terminalRunId?: string, messageId?: string) => {
         for (const listener of transcripts) {
-          listener({ target, messageSeq, message, runId: terminalRunId });
+          listener({ target, messageSeq, message, runId: terminalRunId, messageId });
         }
       };
-      const provenance = { kind: "internal_system", sourceTool: "restart" };
+      const provenance = { kind: "internal_system", sourceTool: "restart", runId: "interrupted-run" };
       const labels = ["Inspect", "Reproduce", "Fix", "Verify"];
       const plan = (completed: number) => labels.map((step, index) => ({
         step, status: index < completed ? "completed" : index === completed ? "in_progress" : "pending",
@@ -1738,6 +1738,10 @@ describe("Mattermost monitor streaming boundaries", () => {
       const patches = () => f.calls.filter(({ method, path }) =>
         method === "PUT" && path === "/posts/original-card/patch"
       ).map(({ body }) => (body.props as Record<string, unknown>).openclaw_task_progress);
+      const resumedChecklist = expect.objectContaining({ status: "in_progress", steps: [
+        { step: "Inspect", status: "completed" },
+        { step: "Verify", status: "in_progress" },
+      ] });
       try {
         emit({ data: { phase: "start" }, restartChannelSource: {
           channel: "mattermost", accountId: "default", to: "channel:channel-1",
@@ -1746,19 +1750,28 @@ describe("Mattermost monitor streaming boundaries", () => {
         commit(10, { role: "user", provenance });
         updatePlan(2);
         await vi.waitFor(() => expect(patches()).toEqual([
+          resumedChecklist,
           expect.objectContaining({ status: "in_progress", steps: plan(2) }),
         ]));
 
         await f.run(async ({ replyOptions }) => {
+          const metadata = {
+            senderId: inbound.user_id, transport: { channel: "mattermost", messageId: inbound.id },
+          };
+          commit(11, { role: "user", provenance, __openclaw: metadata }, undefined, "steered-input");
+          updatePlan(3);
           if (admission === "new run") {
             replyOptions?.onPreparedAgentRunStart?.({ runId: "independent-run", transcriptStart: null });
           } else {
-            commit(11, { role: "user", provenance, __openclaw: {
-              steerTargetRunId: runId, transport: { channel: "mattermost", messageId: inbound.id },
-            } });
+            const confirmed = { role: "user", provenance, __openclaw: { ...metadata, steerTargetRunId: runId } };
+            commit(11, confirmed, undefined, "different-input");
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(patches()).toEqual([resumedChecklist, expect.objectContaining({
+              status: "in_progress", steps: plan(2),
+            })]);
+            commit(11, confirmed, undefined, "steered-input");
           }
         }, undefined, inbound);
-        updatePlan(3);
         updatePlan(4);
         commit(12, { role: "assistant", __openclaw: { runId }, stopReason: "stop" }, runId);
         emit({ data: { phase: "end", stopReason: "stop", executionSettled: true } });
@@ -1769,6 +1782,7 @@ describe("Mattermost monitor streaming boundaries", () => {
           { status: "completed", steps: plan(4) },
         ] : [{ status: "incomplete", steps: plan(2) }];
         await vi.waitFor(() => expect(patches()).toEqual([
+          resumedChecklist,
           expect.objectContaining({ status: "in_progress", steps: plan(2) }),
           ...expected.map((snapshot) => expect.objectContaining(snapshot)),
         ]));

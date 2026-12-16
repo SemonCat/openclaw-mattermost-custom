@@ -98,6 +98,7 @@ type MattermostTaskProgressSnapshot = {
 
 type RestartTask = {
   postId: string;
+  status: "cancelled" | "in_progress";
   plan: Pick<MattermostTaskProgressSnapshot, "hasPlan" | "steps" | "title" | "explanation">;
   postProps?: Record<string, unknown>;
 };
@@ -446,6 +447,7 @@ export function readMattermostRestartTask(
   }
   return {
     postId: post.id,
+    status,
     plan: {
       hasPlan,
       title: typeof card.title === "string" ? normalizeTitle(card.title) : undefined,
@@ -790,11 +792,16 @@ export function createMattermostTaskProgressCard(params: {
       lifecycleTerminal = undefined;
       lifecycleTerminalNote = undefined;
     },
-    adoptRestartTask: (task: RestartTask) => {
-      if (taskPostId || latestSnapshot || parentFinished) return;
+    adoptRestartTask: (task: RestartTask, isCurrent?: () => boolean) => {
+      if (taskPostId || latestSnapshot || parentFinished || isCurrent?.() === false) return;
       taskPostId = task.postId;
       postProps = task.postProps ?? postProps;
-      latestSnapshot = { ...task.plan, revision: 0, status: "in_progress" };
+      // The host-confirmed automatic restart can reopen a cancelled card
+      // before a tool saves another plan. Manual adoption still awaits activity.
+      const publish = isCurrent !== undefined && task.status === "cancelled";
+      latestSnapshot = { ...task.plan, revision: publish ? ++nextRevision : 0, status: "in_progress" };
+      if (publish) return schedulePublish(isCurrent);
+      return undefined;
     },
     noteAgentEvent: (event: MattermostTaskProgressAgentEvent) => {
       if (
