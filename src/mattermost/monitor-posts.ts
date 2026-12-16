@@ -3,7 +3,6 @@ import {
   formatInboundEnvelope,
   resolveInboundSessionEnvelopeContextAsync,
 } from "openclaw/plugin-sdk/channel-inbound";
-import { resolvePinnedMainDmOwnerFromAllowlist } from "openclaw/plugin-sdk/security-runtime";
 import {
   normalizeOptionalString,
   normalizeTrimmedStringList,
@@ -14,10 +13,10 @@ import { resolveMattermostGroupContext } from "../group-context.js";
 import { isMattermostNativeSkillAllowed } from "./native-commands.js";
 import { isMattermostSystemPost, type MattermostPost } from "./client.js";
 import { waitForMattermostChannelModelTransition } from "./channel-model-transition.js";
+import { resolveMattermostPinnedMainDmOwner } from "./ingress-identity.js";
 import { resolveMattermostPostActivation } from "./monitor-activation.js";
 import {
   formatMattermostDirectMessageDropLog,
-  normalizeMattermostAllowEntry,
   resolveMattermostMonitorInboundAccess,
   shouldRetainMattermostSenderHistory,
 } from "./monitor-auth.js";
@@ -498,10 +497,9 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
     const ctxPayload = eventPlan.finalizeContext(postContext, gatewayIngress ? accessDecision : undefined);
     const pinnedMainDmOwner =
       kind === "direct"
-        ? resolvePinnedMainDmOwnerFromAllowlist({
+        ? resolveMattermostPinnedMainDmOwner({
             dmScope: cfg.session?.dmScope,
             allowFrom: account.config.allowFrom,
-            normalizeEntry: normalizeMattermostAllowEntry,
           })
         : null;
     monitor.logVerboseMessage(

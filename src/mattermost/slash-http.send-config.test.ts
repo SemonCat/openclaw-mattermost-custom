@@ -1,10 +1,12 @@
 // Mattermost tests cover slash http.send config plugin behavior.
 import { ServerResponse, type IncomingMessage } from "node:http";
 import { PassThrough } from "node:stream";
+import type { ChannelTurnRecordOptions } from "openclaw/plugin-sdk/channel-inbound";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/core";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ResolvedMattermostAccount } from "./accounts.js";
+import type { MattermostSlashCommandPayload } from "./slash-commands.js";
 
 const mockState = vi.hoisted(() => ({
   runtimeConfig: {} as OpenClawConfig,
@@ -27,7 +29,7 @@ const mockState = vi.hoisted(() => ({
       res.end(body);
     },
   ),
-  parseSlashCommandPayload: vi.fn(() => ({
+  parseSlashCommandPayload: vi.fn((): MattermostSlashCommandPayload => ({
     token: "valid-token",
     command: "/oc_models",
     text: "models",
@@ -70,7 +72,7 @@ const mockState = vi.hoisted(() => ({
     delete_at: 0,
   })),
   listMattermostCommands: vi.fn(async () => []),
-  dispatchInbound: vi.fn(async () => undefined),
+  dispatchInbound: vi.fn(async (_turn: { record?: ChannelTurnRecordOptions }) => undefined),
   recordCommand: vi.fn(),
 }));
 
@@ -136,6 +138,7 @@ vi.mock("../runtime.js", () => ({
         resolveAgentRoute: vi.fn(() => ({
           agentId: "agent-1",
           sessionKey: "mattermost:session:1",
+          mainSessionKey: "mattermost:session:1",
           accountId: "default",
         })),
       },
@@ -191,6 +194,8 @@ vi.mock("./slash-commands.js", () => ({
 
 let createSlashCommandHttpHandler: typeof import("./slash-http.js").createSlashCommandHttpHandler;
 const callbackUrlFixture = "https://gateway.example.com/slash";
+const ownerUserId = "o".repeat(26);
+const invokingUserId = "u".repeat(26);
 
 function createRequest(body = "token=valid-token"): IncomingMessage {
   const req = new PassThrough();
@@ -419,16 +424,34 @@ describe("slash-http cfg threading", () => {
     );
   });
 
-  it("keeps the authoritative direct route without inheriting the command team", async () => {
+  it.each([
+    { allowFrom: [`mattermost:${ownerUserId}`], rootId: undefined, pin: true },
+    { allowFrom: [`mattermost:${invokingUserId}`], rootId: undefined, pin: false },
+    { allowFrom: ["user:*", `mattermost:${ownerUserId}`], rootId: undefined, pin: false },
+    { allowFrom: ["@alice"], rootId: undefined, pin: false },
+    { allowFrom: [`@${ownerUserId}`], rootId: undefined, pin: false },
+    { allowFrom: ["accessGroup:operators"], rootId: undefined, pin: false },
+    { allowFrom: [`mattermost:${ownerUserId}`, "@alice"], rootId: undefined, pin: false },
+    { allowFrom: [`mattermost:${ownerUserId}`], rootId: "a".repeat(26), pin: false },
+  ])("preserves a native DM command's route with allowFrom=$allowFrom root=$rootId", async ({
+    allowFrom,
+    rootId,
+    pin,
+  }) => {
+    mockState.runtimeConfig = {
+      session: { dmScope: "main" },
+      channels: { mattermost: { allowFrom, replyToModeByChatType: { direct: "all" } } },
+    };
     mockState.resolveMattermostModelPickerEntry.mockReturnValueOnce(null);
     mockState.parseSlashCommandPayload.mockReturnValueOnce({
       token: "valid-token",
       command: "/oc_status",
       text: "status",
       channel_id: "dm-1",
-      user_id: "user-1",
+      user_id: invokingUserId,
       user_name: "alice",
       team_id: "team-1",
+      root_id: rootId,
     });
     mockState.getMattermostCommand.mockResolvedValueOnce({
       id: "cmd-status",
@@ -450,7 +473,7 @@ describe("slash-http cfg threading", () => {
       roomLabel: "Alice",
     });
     const handler = createSlashCommandHttpHandler({
-      account: accountFixture,
+      account: { ...accountFixture, config: { replyToModeByChatType: { direct: "all" } } },
       cfg: {} as OpenClawConfig,
       runtime: {} as RuntimeEnv,
       registeredCommands: [
@@ -472,11 +495,25 @@ describe("slash-http cfg threading", () => {
         ctxPayload: expect.objectContaining({
           ChatType: "direct",
           ConversationRouteContextObserved: true,
-          ConversationRoutePeerId: "user-1",
+          ConversationRoutePeerId: invokingUserId,
           GroupSpace: undefined,
           InboundAccessAuthorized: true,
+          SessionKey: rootId ? `mattermost:session:1:thread:${rootId}` : "mattermost:session:1",
         }),
       }),
+    );
+    expect(mockState.dispatchInbound.mock.lastCall?.[0].record).toEqual(
+      pin
+        ? {
+            updateLastRoute: {
+              sessionKey: "mattermost:session:1",
+              channel: "mattermost",
+              to: `user:${invokingUserId}`,
+              accountId: "default",
+              mainDmOwnerPin: { ownerRecipient: ownerUserId, senderRecipient: invokingUserId },
+            },
+          }
+        : undefined,
     );
   });
 

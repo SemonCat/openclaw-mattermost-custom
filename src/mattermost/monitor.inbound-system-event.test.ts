@@ -3408,7 +3408,8 @@ describe("mattermost inbound user posts", () => {
     expect(ctx?.CommandAuthorized).toBe(true);
   });
 
-  it("pins direct-message main route updates to the configured owner", async () => {
+  it.each([true, false])("pins main DM route only for a native ID (%s)", async (useNativeId) => {
+    const ownerUserId = "u".repeat(26);
     const socket = new FakeWebSocket();
     const abortController = new AbortController();
     mockState.abortController = abortController;
@@ -3421,7 +3422,8 @@ describe("mattermost inbound user posts", () => {
           chatmode: "onmessage",
           dmPolicy: "allowlist",
           groupPolicy: "open",
-          allowFrom: ["user-1"],
+          allowFrom: [useNativeId ? ownerUserId : "@alice"],
+          dangerouslyAllowNameMatching: !useNativeId,
         },
       },
     };
@@ -3454,14 +3456,14 @@ describe("mattermost inbound user posts", () => {
         post: JSON.stringify({
           id: "post-dm-1",
           channel_id: "dm-1",
-          user_id: "user-1",
+          user_id: ownerUserId,
           message: "direct hello",
           create_at: 1_714_000_000_000,
         }),
       },
       broadcast: {
         channel_id: "dm-1",
-        user_id: "user-1",
+        user_id: ownerUserId,
       },
     });
     socket.emitClose(1000);
@@ -3474,17 +3476,24 @@ describe("mattermost inbound user posts", () => {
     const updateLastRoute = recordCall?.updateLastRoute;
     expect(updateLastRoute?.sessionKey).toBe("mattermost:default:channel:chan-1");
     expect(updateLastRoute?.channel).toBe("mattermost");
-    expect(updateLastRoute?.to).toBe("user:user-1");
+    expect(updateLastRoute?.to).toBe(`user:${ownerUserId}`);
     expect(updateLastRoute?.accountId).toBe("default");
-    expect(updateLastRoute?.mainDmOwnerPin?.ownerRecipient).toBe("user-1");
-    expect(updateLastRoute?.mainDmOwnerPin?.senderRecipient).toBe("user-1");
-    expect(typeof updateLastRoute?.mainDmOwnerPin?.onSkip).toBe("function");
+    expect(updateLastRoute?.mainDmOwnerPin).toEqual(
+      useNativeId
+        ? {
+            ownerRecipient: ownerUserId,
+            senderRecipient: ownerUserId,
+            onSkip: expect.any(Function),
+          }
+        : undefined,
+    );
     expect(recordCall?.createIfMissing).toBeUndefined();
     expect(recordCall?.groupResolution).toBeUndefined();
     expect(recordCall?.onRecordError).toBeInstanceOf(Function);
   });
 
   it("keeps per-channel direct-message route updates on the isolated session", async () => {
+    const ownerUserId = "u".repeat(26);
     const socket = new FakeWebSocket();
     const abortController = new AbortController();
     mockState.abortController = abortController;
@@ -3498,14 +3507,14 @@ describe("mattermost inbound user posts", () => {
           chatmode: "onmessage",
           dmPolicy: "allowlist",
           groupPolicy: "open",
-          allowFrom: ["user-1"],
+          allowFrom: [ownerUserId],
         },
       },
     };
     const runtimeCore = createRuntimeCore(directConfig, {
       lastRoutePolicy: "session",
       mainSessionKey: "agent:main:main",
-      sessionKey: "agent:main:mattermost:direct:user-1",
+      sessionKey: `agent:main:mattermost:direct:${ownerUserId}`,
     });
     mockState.runtimeCore = runtimeCore;
     mockState.resolveChannelInfo.mockResolvedValue({
@@ -3538,14 +3547,14 @@ describe("mattermost inbound user posts", () => {
         post: JSON.stringify({
           id: "post-dm-2",
           channel_id: "dm-1",
-          user_id: "user-1",
+          user_id: ownerUserId,
           message: "isolated direct hello",
           create_at: 1_714_000_000_000,
         }),
       },
       broadcast: {
         channel_id: "dm-1",
-        user_id: "user-1",
+        user_id: ownerUserId,
       },
     });
     socket.emitClose(1000);
@@ -3553,12 +3562,12 @@ describe("mattermost inbound user posts", () => {
 
     expect(runtimeCore.channel.session.recordInboundSession).toHaveBeenCalledTimes(1);
     const [recordCall] = runtimeCore.channel.session.recordInboundSession.mock.calls.at(0) ?? [];
-    expect(recordCall?.sessionKey).toBe("agent:main:mattermost:direct:user-1");
+    expect(recordCall?.sessionKey).toBe(`agent:main:mattermost:direct:${ownerUserId}`);
     const updateLastRoute = recordCall?.updateLastRoute;
-    expect(updateLastRoute?.sessionKey).toBe("agent:main:mattermost:direct:user-1");
+    expect(updateLastRoute?.sessionKey).toBe(`agent:main:mattermost:direct:${ownerUserId}`);
     expect(updateLastRoute?.sessionKey).not.toBe("agent:main:main");
     expect(updateLastRoute?.channel).toBe("mattermost");
-    expect(updateLastRoute?.to).toBe("user:user-1");
+    expect(updateLastRoute?.to).toBe(`user:${ownerUserId}`);
     expect(updateLastRoute?.accountId).toBe("default");
     expect(updateLastRoute?.mainDmOwnerPin).toBeUndefined();
   });

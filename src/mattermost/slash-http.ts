@@ -20,6 +20,7 @@ import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runti
 import { truncateUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
 import { resolveMattermostGroupContext } from "../group-context.js";
 import {
+  inspectMattermostAccount,
   resolveMattermostAccount,
   resolveMattermostReplyToMode,
   type ResolvedMattermostAccount,
@@ -32,6 +33,10 @@ import {
   type MattermostChannel,
 } from "./client.js";
 import { buildMattermostNativeForkInvocationId } from "./conversation-fork.js";
+import {
+  normalizeMattermostAllowEntry,
+  resolveMattermostPinnedMainDmOwner,
+} from "./ingress-identity.js";
 import {
   renderMattermostModelSummaryView,
   renderMattermostModelsPickerView,
@@ -1169,11 +1174,22 @@ async function handleSlashCommandAsync(params: {
           extra: attemptContext,
         })
       : forkPlan?.finalizeContext(attemptContext) ?? finalizeInboundContext(attemptContext);
+    const pinnedMainDmOwner =
+      kind === "direct" && attemptThread.sessionKey === attemptRoute.mainSessionKey
+        ? resolveMattermostPinnedMainDmOwner({
+            dmScope: attemptCfg.session?.dmScope,
+            allowFrom: inspectMattermostAccount({
+              cfg: attemptCfg,
+              accountId: attemptRoute.accountId,
+            }).config.allowFrom,
+          })
+        : null;
     return {
       cfg: attemptCfg,
       route: attemptRoute,
       thread: attemptThread,
       ctxPayload: attemptCtxPayload,
+      pinnedMainDmOwner,
       skillFilter: groupContext.skillFilter,
     };
   };
@@ -1213,6 +1229,7 @@ async function handleSlashCommandAsync(params: {
           isDirect: kind === "direct",
           dmRetryOptions: account.config.dmChannelRetry,
         });
+        const senderRecipient = normalizeMattermostAllowEntry(senderId);
         return core.channel.inbound.dispatch({
           cfg: attempt.cfg,
           channel: "mattermost",
@@ -1223,6 +1240,22 @@ async function handleSlashCommandAsync(params: {
             sessionKey: attempt.route.sessionKey,
           },
           ctxPayload: attempt.ctxPayload,
+          // This skipped update lets Core also preserve the owner's route during reply setup.
+          record:
+            attempt.pinnedMainDmOwner && senderRecipient && attempt.pinnedMainDmOwner !== senderRecipient
+              ? {
+                  updateLastRoute: {
+                    sessionKey: attempt.route.mainSessionKey,
+                    channel: "mattermost",
+                    to,
+                    accountId: attempt.route.accountId,
+                    mainDmOwnerPin: {
+                      ownerRecipient: attempt.pinnedMainDmOwner,
+                      senderRecipient,
+                    },
+                  },
+                }
+              : undefined,
           delivery: {
             observeMessageSent: true,
             deliver: async (payload) => {

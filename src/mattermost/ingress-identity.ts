@@ -3,6 +3,7 @@ import type {
   ChannelIngressIdentifierKind,
   StableChannelIngressIdentityParams,
 } from "openclaw/plugin-sdk/channel-ingress-runtime";
+import { resolvePinnedMainDmOwnerFromAllowlist } from "openclaw/plugin-sdk/security-runtime";
 import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
 
 const MATTERMOST_USER_NAME_KIND =
@@ -44,4 +45,21 @@ export function normalizeMattermostAllowEntry(entry: string): string {
     .replace(/^@/, "")
     .trim();
   return normalized ? normalizeLowercaseStringOrEmpty(normalized) : "";
+}
+
+export function resolveMattermostPinnedMainDmOwner(params: {
+  dmScope?: string;
+  allowFrom?: Array<string | number>;
+}): string | null {
+  const owner = resolvePinnedMainDmOwnerFromAllowlist({
+    ...params,
+    normalizeEntry: (entry) => {
+      const normalized = normalizeMattermostAllowEntry(entry);
+      // Keep explicit username aliases distinct from native user IDs when counting owners.
+      return normalized && /^(?:(?:mattermost|user):\s*)?@/iu.test(entry.trim())
+        ? `@${normalized}`
+        : normalized;
+    },
+  });
+  return owner && /^[a-z0-9]{26}$/u.test(owner) ? owner : null;
 }
