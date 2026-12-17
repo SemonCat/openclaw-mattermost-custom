@@ -10,7 +10,8 @@ type AgentEvent = Parameters<Parameters<Events["onAgentEvent"]>[0]>[0] & {
 };
 type TranscriptUpdate = Parameters<Parameters<Events["onSessionTranscriptUpdate"]>[0]>[0];
 type Card = ReturnType<typeof createMattermostTaskProgressCard>;
-type PendingObservation = TranscriptUpdate | { runId: string; plan: MattermostTaskProgressPlan };
+type PendingObservation = { update: TranscriptUpdate; execInput?: ExecInput } |
+  { runId: string; plan: MattermostTaskProgressPlan };
 type ExecOutcome = "completed" | "failed" | "cancelled" | "skipped";
 type ExecReceipt = Promise<ExecOutcome>;
 type ExecContinuationEvents = {
@@ -19,11 +20,14 @@ type ExecContinuationEvents = {
   ) => readonly ExecReceipt[];
 };
 type ExecContinuation = {
-  origins: Set<string>;
   observed: Set<ExecReceipt>;
-  pending: Set<ExecReceipt>;
+  pending: Map<ExecReceipt, string>;
   outcome: ExecOutcome;
+  admittedWake?: boolean;
 };
+type ExecInput = ExecContinuation | "foreign";
+type MattermostSource = { postId: string; senderId: string };
+type InitialSteer = { senderId: string; row?: { id: string; seq: number }; confirmed?: boolean };
 const OWNER_TTL_MS = 24 * 60 * 60 * 1_000;
 const MAX_OWNERS = 100;
 const MAX_PENDING = 32;
@@ -86,6 +90,12 @@ function readExecOrigin(message: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function hasPendingExecOrigin(exec: ExecContinuation | undefined, runId: string | undefined): boolean {
+  if (!exec || !runId) return false;
+  for (const origin of exec.pending.values()) if (origin === runId) return true;
+  return false;
+}
+
 function successfulWrappedResult(message: Record<string, unknown>, requireSave = false): boolean {
   if (message.isError !== false || !Array.isArray(message.content)) return false;
   for (const value of message.content) {
@@ -109,7 +119,8 @@ type Owner = {
   sessionKey: string;
   card: Card;
   initialRunId?: string;
-  initialMattermostSource?: { postId: string; senderId: string };
+  initialMattermostSource?: MattermostSource;
+  initialSteers?: Map<string, InitialSteer>;
   ready: boolean;
   active: boolean;
   seq: number;
@@ -134,13 +145,21 @@ type Owner = {
   finishingGeneration?: number;
   releasing?: boolean;
   trackingEnded?: boolean;
+  superseded?: boolean;
 };
+
+function waitingForInitialSteer(owner: Owner): boolean {
+  if (!owner.initialSteers) return false;
+  for (const candidate of owner.initialSteers.values()) if (candidate.row && !candidate.confirmed) return true;
+  return false;
+}
 
 export function createMattermostTaskCardContinuation(params: {
   events: Events & ExecContinuationEvents;
   log: (message: string) => void;
 }) {
-  const owners = new Map<string, Owner>();
+  const owners = new Set<Owner>();
+  const inboundSteers = new Map<string, { sessionKey: string; senderId: string }>();
   type Draft = { retire: () => void };
   const drafts = new Map<Draft, { agentId: string; sessionId: string; sessionKey: string;
     timer: ReturnType<typeof setTimeout> }>();
@@ -148,7 +167,7 @@ export function createMattermostTaskCardContinuation(params: {
     const entry = drafts.get(draft);
     if (entry) clearTimeout(entry.timer);
     drafts.delete(draft);
-    for (const owner of owners.values()) {
+    for (const owner of owners) {
       if (owner.adoptedDraft !== draft) continue;
       if (owner.exec) {
         owner.adoptedDraft = undefined;
@@ -178,8 +197,13 @@ export function createMattermostTaskCardContinuation(params: {
     owner.exec = undefined;
     if (!retainForFreshRun) {
       clearTimeout(owner.timer);
-      if (owners.get(owner.sessionKey) === owner) owners.delete(owner.sessionKey);
+      owners.delete(owner);
     }
+  };
+  const endTracking = (owner: Owner) => {
+    retire(owner);
+    owner.trackingEnded = true;
+    if (owner.ready) void owner.card.finishTracking(() => !stopped);
   };
   const createOwner = (input: Pick<Owner, "agentId" | "sessionId" | "sessionKey" | "card" |
     "initialRunId" | "initialMattermostSource" | "adoptedDraft">): Owner | undefined => {
@@ -190,7 +214,7 @@ export function createMattermostTaskCardContinuation(params: {
       pending: [], bufferingContinuation: false, lifecycle: new Map(), tail: Promise.resolve(),
       timer: setTimeout(() => retire(owner), OWNER_TTL_MS) };
     owner.timer.unref?.();
-    owners.set(owner.sessionKey, owner);
+    owners.add(owner);
     return owner;
   };
   const hasHostCustody = (owner: Owner) => {
@@ -213,12 +237,22 @@ export function createMattermostTaskCardContinuation(params: {
   };
   const fenceInput = (owner: Owner, retainForFreshRun = false) => {
     owner.nativeProjection = false;
+    owner.initialSteers?.clear();
     const hadExec = Boolean(owner.exec);
     owner.exec = undefined;
     if (hadExec) owner.execClosed = true;
     if (!hasHostCustody(owner)) { retire(owner, retainForFreshRun); return; }
     resetInput(owner);
     if (!owner.ready || hadExec) owner.card.suspendContinuation(hadExec);
+  };
+  const fenceHumanInput = (owner: Owner) => {
+    if (!owner.exec && !owner.ready && owner.initialRunId) observeExec(owner, owner.initialRunId);
+    if (!owner.exec) { fenceInput(owner, true); return; }
+    // A separate human turn cannot claim this card. Its pending, exact exec
+    // origins and any already admitted exec wake still own their work.
+    owner.nativeProjection = false;
+    owner.initialSteers?.clear();
+    if ((owner.input || owner.bufferingContinuation) && !(owner.input?.exec && owner.runId)) resetInput(owner);
   };
   const queue = (owner: Owner, operation: (isCurrent: () => boolean) => Promise<void>) => {
     const generation = owner.generation;
@@ -249,15 +283,36 @@ export function createMattermostTaskCardContinuation(params: {
     else owner.pending.push(observation);
   };
   const finishExec = (owner: Owner, exec: ExecContinuation) => {
-    if (!owner.ready || exec.pending.size > 0) return;
+    if (!owner.ready || waitingForInitialSteer(owner) || exec.pending.size > 0) return;
     owner.tail = owner.tail.then(async () => {
-      const isCurrent = () => owner.active && owner.exec === exec;
-      if (!isCurrent() || exec.pending.size > 0) return;
-      await owner.card.finish({
-        outcome: exec.outcome === "skipped" ? undefined : exec.outcome,
-        execContinuationPending: false,
-        isCurrent,
-      });
+      const isCurrent = () => owner.active && owner.exec === exec &&
+        !waitingForInitialSteer(owner) && exec.pending.size === 0;
+      if (!isCurrent()) return;
+      if (owner.input?.exec && owner.runId) {
+        // The exec receipt settles after its wake. Capture any new execs that
+        // wake launched even when it emitted no terminal assistant row.
+        observeExec(owner, owner.runId);
+        if (exec.pending.size) return;
+      }
+      const yielded = owner.runId !== undefined && owner.yieldedRunId === owner.runId;
+      if (owner.superseded && (yielded || !exec.admittedWake)) {
+        owner.card.suspendContinuation(true);
+        await owner.card.finishTracking(isCurrent);
+      } else if (yielded) {
+        return;
+      } else if (!owner.nativeProjection && !exec.admittedWake) {
+        owner.exec = undefined;
+        owner.execClosed = true;
+        owner.card.suspendContinuation(true);
+        if (!hasHostCustody(owner)) retire(owner, true);
+        return;
+      } else {
+        await owner.card.finish({
+          outcome: exec.outcome === "skipped" ? undefined : exec.outcome,
+          execContinuationPending: false,
+          isCurrent,
+        });
+      }
       if (!isCurrent()) return;
       owner.exec = undefined;
       owner.execClosed = true;
@@ -268,13 +323,13 @@ export function createMattermostTaskCardContinuation(params: {
     });
   };
   const observeExec = (owner: Owner, runId: string) => {
-    if (!owner.active || !owner.nativeProjection || owner.execClosed || !params.events.getPendingExecContinuations) return;
+    if (!owner.active || owner.execClosed || !params.events.getPendingExecContinuations ||
+        !owner.nativeProjection && !owner.input?.exec && !(owner.exec && runId === owner.initialRunId)) return;
     try {
       const { agentId, sessionId, sessionKey } = owner;
       const receipts = params.events.getPendingExecContinuations({ agentId, sessionId, sessionKey, runId });
       if (!receipts.length) return;
-      const exec = owner.exec ??= { origins: new Set(), observed: new Set(), pending: new Set(), outcome: "skipped" };
-      exec.origins.add(runId);
+      const exec = owner.exec ??= { observed: new Set(), pending: new Map(), outcome: "skipped" };
       const settle = (receipt: ExecReceipt, outcome: ExecOutcome) => {
         if (!owner.active || owner.exec !== exec) return;
         exec.pending.delete(receipt);
@@ -285,7 +340,7 @@ export function createMattermostTaskCardContinuation(params: {
       for (const receipt of receipts) {
         if (exec.observed.has(receipt)) continue;
         exec.observed.add(receipt);
-        exec.pending.add(receipt);
+        exec.pending.set(receipt, runId);
         void receipt.then(outcome => settle(receipt, outcome), () => settle(receipt, "failed"));
       }
     } catch (error: unknown) {
@@ -331,6 +386,7 @@ export function createMattermostTaskCardContinuation(params: {
         owner.terminalRunId = undefined;
       }
       if (owner.releasing || !owner.card.canContinue()) retire(owner);
+      else if (owner.exec) finishExec(owner, owner.exec);
     });
   };
   const failedLifecycle = (event: MattermostTaskProgressAgentEvent) =>
@@ -350,7 +406,7 @@ export function createMattermostTaskCardContinuation(params: {
       if (isCurrent()) retire(owner);
     });
   };
-  const consume = (owner: Owner, update: TranscriptUpdate) => {
+  const consume = (owner: Owner, update: TranscriptUpdate, execInput?: ExecInput) => {
     const message = record(update.message);
     if (!message) return;
     // A missing sequence cannot establish that a row follows the correlated input.
@@ -371,19 +427,29 @@ export function createMattermostTaskCardContinuation(params: {
       });
     if (!provisionalAbort) owner.seq = update.messageSeq;
     if (message.role === "user") {
-      if (owner.nativeProjection && isAutomaticInput(message)) {
+      const provenance = record(message.provenance);
+      const execOrigin = readExecOrigin(message);
+      const exec = execInput ? execInput === owner.exec : hasPendingExecOrigin(owner.exec, execOrigin);
+      if (execInput === "foreign" || !exec && owner.exec && isAutomaticInput(message)) {
+        // An intervening input ends an unbound wake window. A run that already
+        // proved its place in this chain keeps its committed writes.
+        if (owner.input && !(owner.input.exec && owner.runId)) resetInput(owner);
+        return;
+      }
+      if (exec || owner.nativeProjection && isAutomaticInput(message)) {
         // A native receipt may precede buffered committed rows. It grants no
         // writes until this input's successor proves a successful native save.
-        const execOrigin = readExecOrigin(message);
-        const exec = Boolean(execOrigin && owner.exec?.origins.has(execOrigin));
-        const closedExecInput = owner.execClosed && record(message.provenance)?.sourceTool === "exec";
+        const closedExecInput = owner.execClosed && provenance?.sourceTool === "exec";
         resetInput(owner, !owner.exec || exec);
         if (exec || (!owner.exec && !closedExecInput)) {
           owner.input = { seq: update.messageSeq, requireSave: true, exec, execWake: Boolean(execOrigin) };
         }
         return;
       }
-      const provenance = record(message.provenance);
+      if (!provenance || provenance.kind === "external_user") {
+        fenceHumanInput(owner);
+        return;
+      }
       if (provenance?.kind !== "inter_session" || provenance.sourceChannel !== "internal" ||
           provenance.sourceTool !== "subagent_settle" ||
           typeof provenance.sourceSessionKey !== "string" || !provenance.sourceSessionKey.trim()) {
@@ -424,7 +490,7 @@ export function createMattermostTaskCardContinuation(params: {
       for (const value of message.content) {
         const block = record(value);
         if (block?.type !== "toolCall" || typeof block.id !== "string") continue;
-        const direct = owner.input.restart === true && block.name === "progress_card";
+        const direct = block.name === "progress_card";
         if (!direct && block.name !== "tool_call" && block.name !== "dispatch_action") continue;
         const args = record(block.arguments);
         const pendingPlan = readPlan(direct ? args : args?.id === PROGRESS_TOOL_ID ? args.args : undefined);
@@ -450,6 +516,7 @@ export function createMattermostTaskCardContinuation(params: {
       if (owner.usedRuns.size >= MAX_PENDING) { retire(owner); return; }
       owner.runId = rowRunId;
       owner.usedRuns.add(rowRunId);
+      if (owner.input.exec && owner.exec) owner.exec.admittedWake = true;
       queue(owner, async (isCurrent) => {
         if (!await owner.card.beginContinuation(rowRunId, isCurrent) && isCurrent()) retire(owner);
       });
@@ -493,8 +560,13 @@ export function createMattermostTaskCardContinuation(params: {
     for (const observation of owner.pending.splice(0)) {
       if (!owner.active) break;
       if ("plan" in observation) consumeNativePlan(owner, observation.runId, observation.plan);
-      else consume(owner, observation);
+      else consume(owner, observation.update, observation.execInput);
     }
+  };
+  const drainInitialObservations = (owner: Owner) => {
+    if (!owner.ready || waitingForInitialSteer(owner)) return;
+    drainObservations(owner);
+    if (owner.exec) finishExec(owner, owner.exec);
   };
   const drainRestartObservations = (owner: Owner) => {
     const runId = owner.runId;
@@ -505,21 +577,7 @@ export function createMattermostTaskCardContinuation(params: {
     if (event && failedLifecycle(event)) finishFailure(owner, event);
     else finishCommitted(owner);
   };
-  const unsubscribeTranscript = params.events.onSessionTranscriptUpdate((update) => {
-    // The host owns adopted task debt across steers. Only incarnation replacement
-    // (or account stop/expiry) revokes transport custody here, never human prose.
-    for (const [draft, target] of drafts) {
-      if (update.target.sessionKey === target.sessionKey &&
-          (update.target.agentId !== target.agentId || update.target.sessionId !== target.sessionId)) {
-        retireDraft(draft);
-      }
-    }
-    const owner = owners.get(update.target.sessionKey);
-    if (!owner?.active) return;
-    if (update.target.agentId !== owner.agentId || update.target.sessionId !== owner.sessionId) {
-      retire(owner);
-      return;
-    }
+  const consumeTranscript = (owner: Owner, update: TranscriptUpdate, execInput?: ExecInput) => {
     const message = record(update.message);
     const restart = owner.input;
     if (restart?.restart) {
@@ -567,16 +625,53 @@ export function createMattermostTaskCardContinuation(params: {
       }
       if (!message || committedRunId(update) !== restart.candidateRunId) return;
       if (!owner.ready || restart.pendingSteers?.size) {
-        bufferObservation(owner, update);
+        bufferObservation(owner, { update, execInput });
         return;
       }
     }
-    if (owner.initialMattermostSource && message?.role === "user") {
+    if (message?.role === "user" && !restart?.restart) {
       const metadata = record(message.__openclaw);
       const transport = record(metadata?.transport);
-      if (transport?.channel === "mattermost" &&
-          transport.messageId === owner.initialMattermostSource.postId &&
+      const postId = transport?.channel === "mattermost" && typeof transport.messageId === "string"
+        ? transport.messageId : undefined;
+      if (postId && postId === owner.initialMattermostSource?.postId &&
           metadata?.senderId === owner.initialMattermostSource.senderId) return;
+      let steer = postId ? owner.initialSteers?.get(postId) : undefined;
+      const inbound = postId ? inboundSteers.get(postId) : undefined;
+      if (!steer && postId && owner.initialRunId && owner.nativeProjection && !owner.ready &&
+          inbound?.sessionKey === owner.sessionKey && inbound.senderId === metadata?.senderId &&
+          (owner.initialSteers?.size ?? 0) < MAX_PENDING) {
+        // The inbound post can arrive before the original run publishes its
+        // first plan and registers an owner. The post alone grants no writes.
+        const steers = owner.initialSteers ??= new Map();
+        steer = { senderId: inbound.senderId };
+        steers.set(postId, steer);
+      }
+      const matchesCandidate = steer && metadata?.senderId === steer.senderId;
+      const { messageId, messageSeq } = update;
+      const confirmedRun = metadata?.steerTargetRunId;
+      if (steer?.confirmed && matchesCandidate && steer.row &&
+          steer.row.id === messageId && steer.row.seq === messageSeq) return;
+      if (typeof messageSeq === "number" && typeof confirmedRun === "string" &&
+          (confirmedRun === owner.initialRunId && (!owner.ready || matchesCandidate) ||
+            owner.input && confirmedRun === owner.runId) &&
+          (!steer?.row || matchesCandidate && steer.row.id === messageId && steer.row.seq === messageSeq)) {
+        if (postId && steer && matchesCandidate) {
+          steer.confirmed = true;
+          if (messageId) steer.row = { id: messageId, seq: messageSeq };
+          inboundSteers.delete(postId);
+        }
+        drainInitialObservations(owner);
+        return;
+      }
+      if (steer && matchesCandidate && !owner.ready && confirmedRun === undefined &&
+          messageId && typeof messageSeq === "number" &&
+          (!steer.row || steer.row.id === messageId && steer.row.seq === messageSeq)) {
+        // A Mattermost input can be committed before Core accepts its steer.
+        // Wait for the matching annotation or a distinct prepared run.
+        steer.row = { id: messageId, seq: messageSeq };
+        return;
+      }
     }
     if (owner.releasing) {
       const provenance = record(message?.provenance);
@@ -586,20 +681,28 @@ export function createMattermostTaskCardContinuation(params: {
           !owner.card.hasWorkSession(provenance.sourceSessionKey))) retire(owner);
       return;
     }
-    if (!owner.ready) {
-      // User input retires immediately, even while original provider writes are pending.
+    if (!owner.ready || waitingForInitialSteer(owner)) {
       if (message?.role === "user") {
         const provenance = record(message.provenance);
-        if (owner.nativeProjection && isAutomaticInput(message)) {
+        const execOrigin = readExecOrigin(message);
+        const exec = execInput ? execInput === owner.exec : hasPendingExecOrigin(owner.exec, execOrigin);
+        if (execInput === "foreign" || !exec && owner.exec && isAutomaticInput(message)) {
+          if (owner.bufferingContinuation) bufferObservation(owner, { update, execInput });
+          return;
+        }
+        if (exec || owner.nativeProjection && isAutomaticInput(message)) {
           // The original callback remains the writer until finishInitial. Runtime
           // notices must not erase retention or consume its tool-heavy transcript.
           if (provenance?.kind === "internal_system" && !owner.bufferingContinuation) {
-            const execOrigin = readExecOrigin(message);
             if (execOrigin && execOrigin === owner.initialRunId) {
               observeExec(owner, execOrigin);
             }
-            if (!execOrigin || (owner.exec && !owner.exec.origins.has(execOrigin))) return;
+            if (!execOrigin || (owner.exec && !hasPendingExecOrigin(owner.exec, execOrigin))) return;
+            execInput = owner.exec;
           }
+        } else if (!provenance || provenance.kind === "external_user") {
+          fenceHumanInput(owner);
+          return;
         } else if (provenance?.kind !== "inter_session" || provenance.sourceTool !== "subagent_settle" ||
             provenance.sourceChannel !== "internal" ||
             typeof provenance.sourceSessionKey !== "string") { fenceInput(owner); return; }
@@ -613,14 +716,32 @@ export function createMattermostTaskCardContinuation(params: {
         const runId = committedRunId(update);
         if (!owner.bufferingContinuation || !runId || runId === owner.initialRunId) return;
       }
-      bufferObservation(owner, update);
+      bufferObservation(owner, { update, execInput });
       return;
     }
-    consume(owner, update);
+    consume(owner, update, execInput);
+  };
+  const unsubscribeTranscript = params.events.onSessionTranscriptUpdate((update) => {
+    // Transport custody is tied to the session incarnation, across human steers.
+    const matchesTarget = (target: { agentId: string; sessionId: string }) =>
+      target.agentId === update.target.agentId && target.sessionId === update.target.sessionId;
+    for (const [draft, target] of drafts) {
+      if (update.target.sessionKey === target.sessionKey && !matchesTarget(target)) retireDraft(draft);
+    }
+    const candidates = [...owners].filter(owner => owner.sessionKey === update.target.sessionKey);
+    const message = record(update.message);
+    const execOrigin = message?.role === "user" ? readExecOrigin(message) : undefined;
+    const execOwner = execOrigin && candidates.find(owner =>
+      owner.active && matchesTarget(owner) && hasPendingExecOrigin(owner.exec, execOrigin));
+    for (const owner of candidates) {
+      if (!owner.active) continue;
+      if (!matchesTarget(owner)) retire(owner);
+      else consumeTranscript(owner, update, execOwner ? execOwner === owner ? owner.exec : "foreign" : undefined);
+    }
   });
   const unsubscribeAgent = params.events.onAgentEvent((event: AgentEvent) => {
     // Lifecycle events can finalize only a run already proven by committed rows.
-    for (const owner of owners.values()) {
+    for (const owner of owners) {
       if (!owner.active) continue;
       const sameParent = event.sessionKey === owner.sessionKey &&
         (!event.sessionId || event.sessionId === owner.sessionId) &&
@@ -686,28 +807,65 @@ export function createMattermostTaskCardContinuation(params: {
     }
   });
   return {
-    retireSession: (sessionKey: string) => {
-      const owner = owners.get(sessionKey);
-      if (!owner) return;
-      // Mattermost ingress can steer into a recovered run. Keep its card
-      // writable until Core starts a distinct run or commits unrelated input.
-      if (owner.active && !owner.input?.restart) {
-        fenceInput(owner, true);
-        if (owner.active) return;
+    retireSession: (sessionKey: string, source?: MattermostSource) => {
+      const inbound = source && { sessionKey, senderId: source.senderId };
+      if (source && inbound && !stopped) {
+        if (inboundSteers.size >= MAX_OWNERS) inboundSteers.delete(inboundSteers.keys().next().value!);
+        inboundSteers.set(source.postId, inbound);
+      }
+      const candidates = [...owners].filter(owner => owner.sessionKey === sessionKey);
+      for (const owner of candidates) {
+        if (!owner.active || owner.input?.restart) continue;
+        if (!owner.ready && source && owner.initialRunId) continue;
+        if (owner.exec) {
+          fenceHumanInput(owner);
+        } else {
+          fenceInput(owner, true);
+        }
       }
       return (nextRunId: string) => {
-        if (owners.get(sessionKey) !== owner) return;
-        if (owner.input?.restart && owner.input.candidateRunId === nextRunId) return;
-        retire(owner);
-        owner.trackingEnded = true;
-        if (owner.ready) void owner.card.finishTracking(() => !stopped);
+        if (source && inboundSteers.get(source.postId) === inbound) inboundSteers.delete(source.postId);
+        for (const owner of owners) {
+          if (owner.sessionKey !== sessionKey ||
+              (!candidates.includes(owner) && !(source && owner.initialSteers?.has(source.postId)))) continue;
+          if (owner.input?.restart && owner.input.candidateRunId === nextRunId) continue;
+          if (owner.active && (!owner.ready && owner.initialRunId === nextRunId ||
+              owner.input && owner.runId === nextRunId)) continue;
+          if (owner.active && !owner.input?.restart) {
+            fenceHumanInput(owner);
+            if (owner.exec) {
+              if (owner.usedRuns.size < MAX_PENDING) owner.usedRuns.add(nextRunId);
+              finishExec(owner, owner.exec);
+              continue;
+            }
+            if (owner.active && hasHostCustody(owner)) continue;
+          }
+          endTracking(owner);
+        }
       };
     },
     register: (input: { agentId: string; sessionId: string; sessionKey: string;
       initialRunId: string; card: Card; adoptedDraft?: Draft;
-      initialMattermostSource?: { postId: string; senderId: string } }) => {
-      const previous = owners.get(input.sessionKey);
-      if (previous) retire(previous);
+      initialMattermostSource?: MattermostSource }) => {
+      for (const previous of owners) {
+        if (previous.sessionKey !== input.sessionKey) continue;
+        const sameIncarnation = previous.sessionId === input.sessionId && previous.agentId === input.agentId;
+        if (!sameIncarnation) {
+          retire(previous);
+        } else if (!previous.superseded) {
+          if (previous.card === input.card || previous.initialRunId === input.initialRunId) {
+            retire(previous);
+            continue;
+          }
+          if (previous.active && !previous.input?.restart) fenceHumanInput(previous);
+          if (previous.active && previous.exec) {
+            previous.superseded = true;
+            finishExec(previous, previous.exec);
+          } else {
+            endTracking(previous);
+          }
+        }
+      }
       const owner = createOwner(input);
       if (!owner) return undefined;
       return {
@@ -729,8 +887,7 @@ export function createMattermostTaskCardContinuation(params: {
           if (owner.trackingEnded) void owner.card.finishTracking(() => !stopped);
           if (!owner.active) return;
           if (!owner.card.canContinue()) { retire(owner); return; }
-          drainObservations(owner);
-          if (owner.exec) finishExec(owner, owner.exec);
+          drainInitialObservations(owner);
         },
       };
     },
@@ -738,7 +895,7 @@ export function createMattermostTaskCardContinuation(params: {
       runId: string;
       load: () => Promise<Parameters<Card["adoptRestartTask"]>[0] | undefined>;
     }) => {
-      if (owners.has(input.sessionKey)) return;
+      if ([...owners].some(owner => owner.sessionKey === input.sessionKey && !owner.superseded)) return;
       const { runId, load, ...target } = input;
       const owner = createOwner(target);
       if (!owner) return;
@@ -767,7 +924,8 @@ export function createMattermostTaskCardContinuation(params: {
     },
     stop: () => {
       stopped = true;
-      for (const owner of owners.values()) retire(owner);
+      inboundSteers.clear();
+      for (const owner of owners) retire(owner);
       for (const draft of drafts.keys()) retireDraft(draft);
       unsubscribeTranscript();
       unsubscribeAgent();

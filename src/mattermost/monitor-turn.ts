@@ -227,7 +227,9 @@ export async function dispatchMattermostInboundTurn(
     unsubscribeAgentEvents?.();
     unsubscribeAgentEvents = undefined;
   };
-  const finishPreviousTracking = monitor.taskCardContinuation?.retireSession(thread.sessionKey);
+  const finishPreviousTracking = monitor.taskCardContinuation?.retireSession(
+    thread.sessionKey, { postId: post.id, senderId },
+  );
   let initialRunId: string | undefined;
   let initialRunSessionId: string | undefined;
   let continuationRegistered = false;
@@ -259,7 +261,7 @@ export async function dispatchMattermostInboundTurn(
       continuationOwner = monitor.taskCardContinuation.register({
         agentId: route.agentId, sessionId,
         sessionKey: thread.sessionKey, initialRunId, card: taskProgressCard,
-        ...(restartTask ? { initialMattermostSource: { postId: post.id, senderId } } : {}),
+        initialMattermostSource: { postId: post.id, senderId },
       });
       continuationRegistered = true;
     } catch (error: unknown) {
@@ -726,6 +728,7 @@ export async function dispatchMattermostInboundTurn(
                   continuationOwner = monitor.taskCardContinuation.register({
                     agentId: route.agentId, sessionId,
                     sessionKey: thread.sessionKey, initialRunId, card: taskProgressCard,
+                    initialMattermostSource: { postId: post.id, senderId },
                     adoptedDraft: retained,
                   });
                 }

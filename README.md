@@ -997,45 +997,51 @@ original post with its checklist, new subagents, and terminal status. An empty y
 cancelled so a later explicit reply can retry. A host receipt for pending exec
 work keeps the resumed card active and lets the existing exec continuation settle it.
 
-A native automatic parent continuation can update that same card when committed
-transcript provenance identifies `subagent_settle` from a child recorded by the
-original task, with the exact parent session incarnation and a committed successor
-run. Requester-settle wakes use this same `subagent_settle` provenance; run-id
-spelling grants no authority. Only matching successful native `progress_card`
-calls are applied, including explanation-only or Markdown-only updates and
-revised checklists. A successful terminal with all parent steps completed leaves
-that card Completed; a partial plan remains Incomplete. Continuation finalization
-requires both a committed terminal assistant and its native lifecycle receipt,
-or, for a clean yield without a terminal assistant, a committed successful
-`sessions_yield` result and the strict successful-pause lifecycle above. Repeated
-yields remain In progress. Receipts arriving before committed rows
-are buffered within the existing bounded continuation ownership.
-Without host-adopted custody, new inbound or Web UI input retires continuation
-ownership. Session reset, failure/cancellation, or account stop also retires it.
+A native parent continuation can update the same card when a committed
+`subagent_settle` input names a child the original task recorded, in the exact
+parent session incarnation. Requester-settle wakes use the same provenance.
+An exec wake can continue a retained card when its committed `internal_system`
+input names `exec` and an origin run with a pending host receipt for that
+agent and session incarnation. A successor that launches more exec work can
+carry the same card through another yield. Each origin can have multiple
+pending receipts.
+
+The bridge applies matching successful native `progress_card` saves, including
+direct calls, calls through a wrapper, and committed nested tool records.
+Direct calls require a matching successful result with a positive saved
+revision. Saves can update Markdown, replace the checklist, or change its
+length. Transcript finalization usually joins a committed terminal assistant
+with its native lifecycle receipt. A clean yield uses the strict
+successful-pause lifecycle and proof that `sessions_yield` succeeded.
+Repeated yields keep the card In progress. A settled exec receipt can finish
+its admitted successor even when the successor saved progress and emitted no
+terminal assistant. A successful finish with all steps checked leaves the
+card Completed. A partial checklist remains Incomplete.
+
+Session reset, failure or cancellation, and account stop can end ownership.
 Ownership is in memory with a 24-hour absolute lifetime, at most 100 retained tasks,
 and a bounded 32-row successor buffer; ordinary original-run transcript volume does
 not consume that buffer. Automatic parent continuation uses the existing
 process-local ownership. A continuation never creates a card for an unadmitted
 turn or an accepted post with no usable identity. Final answers keep their
 separate delivery path.
-Automatic `sessions_send` notifications and runtime notices (`internal_system`,
-with no source tool or `exec`) retain observation of the unfinished session card.
-They clear prior run correlation and do not themselves reopen, edit, or finish
-the physical card. A committed successor in the exact parent incarnation must
-successfully save a nonempty native `progress_card`, with a positive saved
-revision, before that same post can follow its plan. Native card revisions are
-session versions, not task identities. Notification text, assistant prose,
-failed saves, and lifecycle receipts alone grant no writes. Initial runtime
-notices leave the original callback writer intact. Unknown input provenance
-continues to fence observation.
+Automatic `sessions_send` notifications and runtime notices can retain
+observation while native-save projection is open. A committed successor in
+the exact parent incarnation must save a nonempty native `progress_card` with
+a positive revision. Exec work with a pending host receipt uses the recorded
+origin. An unrelated wake or ordinary human input closes any unbound exec
+candidate, while the recorded origin and any already admitted exec run remain
+eligible. Initial runtime notices leave the original callback writer intact.
 
-An unprovenanced human correction retires unadopted continuation ownership,
-including during the original run: the transcript API does not prove same-run
-steer adoption on user rows. Later original-run tools alone cannot establish it.
-When a fresh Mattermost turn starts, a previously published card that has lost
-continuation ownership and has no active tracked child is marked Incomplete if
-it is still In progress. The card records that progress tracking ended and
-preserves the last known checklist.
+When Core confirms a Mattermost steer by annotating the same committed input
+row with its target run, that run can keep writing the original card. This
+also covers a steer whose Mattermost post arrived before the original card
+was published. Ordinary human input ends automatic native-save projection
+for the previous task.
+Pending exact exec work can still finish on its original post while a fresh
+task uses a separate card. If a fresh task starts and tracking of the older
+card ends without further exec or active child work, Mattermost marks the
+older card Incomplete and preserves its last checklist.
 
 In progress streaming mode, the host may offer its `adoptProgressDraft`
 capability on a waiting reply. The plugin transfers only a confirmed, bot-owned
@@ -1054,18 +1060,14 @@ the host's prepared activity in one **Work details** post in the source thread.
 If no preview exists yet, Mattermost creates a silent one for the handoff. A
 host that does not offer custody can still send the ordinary status notice.
 
-Current host-adopted custody preserves the original card's observation across
-same-session input. Each input clears previous run/tool correlation; only a fresh
-trusted settle from an already-known child can authorize subsequent committed
-progress and terminal receipts after human input. Human input or a new inbound
-turn permanently closes the automatic native-save projection path for that old
-card, even if host custody remains. Host retirement closes observation and drains an
-already-proven terminal update. If its committed terminal assistant arrived first,
-only that exact run's missing native lifecycle receipt may still finalize the card;
-draft retirement itself never proves completion. New human input, session replacement, account stop,
-and expiry still fence queued writes. Neither activity adoption nor card observation forwards
-assistant transcript prose. Continuation commentary remains subject to the
-host's source-reply policy, and final answers keep their own delivery path.
+Host-adopted custody preserves observation across same-session input. After
+ordinary human input, a trusted settle from a recorded child or an exact live
+exec continuation can authorize committed progress. Host retirement drains an
+already-proven terminal update, and that run's missing lifecycle receipt can
+still finalize the card. A pending exec keeps its own receipt tracking.
+Session replacement, account stop, and expiry revoke queued writes.
+Continuation commentary follows the host's source-reply policy, and final
+answers keep their own delivery path.
 
 ### Styled progress cards on web and desktop
 

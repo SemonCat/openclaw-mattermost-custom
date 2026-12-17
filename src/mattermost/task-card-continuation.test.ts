@@ -322,10 +322,13 @@ describe("native session-card projection after automatic input", () => {
         await drain();
         const writes = f.request.mock.calls.length;
         if (boundary === "foreign exec") {
+          wake("first-wake");
           wake("unrelated-run");
           saveAndEnd("unrelated-wake");
         } else if (boundary === "human input") {
+          wake("first-wake");
           f.emit({ role: "user", content: [] });
+          saveAndEnd("human-run");
         } else {
           f.emit({ role: "user", provenance: { kind: "inter_session", sourceChannel: "internal",
             sourceTool: "subagent_settle", sourceSessionKey: "untracked-child" } });
@@ -337,7 +340,7 @@ describe("native session-card projection after automatic input", () => {
         saveAndEnd("second-wake");
         receipt.resolve("completed");
         await drain();
-        if (boundary === "foreign exec") {
+        if (boundary !== "missing receipt") {
           expect(f.message()).toContain("Task progress · Completed");
         } else {
           expect(f.request.mock.calls).toHaveLength(writes);
@@ -375,6 +378,24 @@ describe("native session-card projection after automatic input", () => {
       f.end(runId, lifecycle);
       await drain();
       expect(f.message()).toContain("Task progress · Completed");
+      expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
+    } finally { f.bridge.stop(); }
+  });
+
+  it("retains the exact wake when its receipt settles before initial presentation finishes", async () => {
+    const receipt = Promise.withResolvers<"completed">();
+    const f = await fixture({ yielded: true, noChildren: true, execRunId: "original-run", execReceipt: receipt.promise });
+    try {
+      f.emit({ role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId: "original-run" } });
+      f.emit(nativeSave("early-wake"));
+      receipt.resolve("completed");
+      await drain();
+      expect(f.message()).not.toContain("Product checks");
+
+      await f.finish();
+      await drain();
+      expect(f.message()).toContain("Task progress · Completed");
+      expect(f.message()).toContain("- [x] Product checks");
       expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
     } finally { f.bridge.stop(); }
   });

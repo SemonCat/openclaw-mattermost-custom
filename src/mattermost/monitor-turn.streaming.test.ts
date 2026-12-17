@@ -635,6 +635,7 @@ describe("Mattermost monitor streaming boundaries", () => {
     { beforeCleanup: true, surface: "nested", prepared: false },
     { beforeCleanup: false, surface: "wrapped", prepared: false },
     { beforeCleanup: false, surface: "wrapped", prepared: true },
+    { beforeCleanup: false, surface: "direct", prepared: true },
   ])("updates the yielded task card across separated exec wakes (before cleanup: $beforeCleanup, save: $surface, prepared session: $prepared)", async ({ beforeCleanup, surface, prepared }) => {
     vi.useFakeTimers();
     const f = fixture("off");
@@ -703,6 +704,8 @@ describe("Mattermost monitor streaming boundaries", () => {
             scopeId: runId, afterEntryId: null, startOrder: 0, parentToolCallId: `${runId}-wrapper`,
             toolCallId: `${runId}-progress`, startedAt: 1, timestamp: 1,
             input: args, isError: false, result: { content: [], details } }, timestamp: 1 });
+      } else if (surface === "direct") {
+        tool(runId, "progress_card", args, details);
       } else {
         const descriptor = { id: "openclaw:core:progress_card", name: "progress_card", source: "openclaw" };
         const content = [{ type: "text", text: `Progress card updated (rev ${revision}, ${completed}/2 done)` }];
@@ -779,6 +782,189 @@ describe("Mattermost monitor streaming boundaries", () => {
       expect(writes.at(-1)?.path).toBe("/posts/post-1/patch");
     } finally {
       continuation.stop();
+    }
+  });
+
+  it.each(["plain follow-up", "fresh card", "fresh card without a final wake"] as const)("keeps direct exec continuation isolated with %s", async (followup) => {
+    const freshCard = followup !== "plain follow-up";
+    vi.useFakeTimers();
+    const f = fixture("off");
+    type Events = MattermostMonitorContext["core"]["events"];
+    const transcripts = new Set<Parameters<Events["onSessionTranscriptUpdate"]>[0]>();
+    const agents = new Set<Parameters<Events["onAgentEvent"]>[0]>();
+    const target = { agentId: "main", sessionId: "test-session",
+      sessionKey: "agent:main:mattermost:channel:channel-1:thread:thread-1" };
+    const pending = new Map<string, Set<Promise<"completed">>>();
+    const registerExec = (origin: string) => {
+      const { promise, resolve } = Promise.withResolvers<"completed">();
+      const receipts = pending.get(origin) ?? new Set();
+      receipts.add(promise);
+      pending.set(origin, receipts);
+      return () => {
+        receipts.delete(promise);
+        resolve("completed");
+      };
+    };
+    const events = {
+      getPendingExecContinuations: (scope: typeof target & { runId: string }) =>
+        scope.agentId === target.agentId && scope.sessionId === target.sessionId &&
+        scope.sessionKey === target.sessionKey ? [...pending.get(scope.runId) ?? []] : [],
+      onSessionTranscriptUpdate: (listener: Parameters<Events["onSessionTranscriptUpdate"]>[0]) => {
+        transcripts.add(listener);
+        return () => { transcripts.delete(listener); };
+      },
+      onAgentEvent: (listener: Parameters<Events["onAgentEvent"]>[0]) => {
+        agents.add(listener);
+        return () => { agents.delete(listener); };
+      },
+    };
+    f.monitor.core.events = events;
+    const bridge = createMattermostTaskCardContinuation({ events, log: vi.fn() });
+    f.monitor.taskCardContinuation = bridge;
+    let seq = 0;
+    const emit = (message: unknown, messageSeq = ++seq) => {
+      for (const listener of transcripts) listener({
+        target, message, messageSeq, messageId: `row-${messageSeq}`,
+      });
+    };
+    const tool = (runId: string, name: string, args: unknown, details: unknown, isError = false) => {
+      const id = `${runId}-${name}-${seq}`;
+      emit({ role: "assistant", __openclaw: { runId }, stopReason: "toolUse",
+        content: [{ type: "toolCall", id, name, arguments: args }] });
+      emit({ role: "toolResult", __openclaw: { runId }, toolName: name, toolCallId: id,
+        isError, content: [], details });
+    };
+    const yieldRun = (runId: string) => {
+      tool(runId, "sessions_yield", {}, { status: "yielded" });
+      for (const listener of agents) listener({
+        ...target, runId, stream: "lifecycle", data: {
+          phase: "end", executionSettled: true, stopReason: "end_turn", yielded: true,
+          livenessState: "paused", aborted: false,
+          terminalReceipt: { runId, sessionId: target.sessionId, successfulToolNames: ["sessions_yield"] },
+        },
+      });
+    };
+    const wake = (origin: string) => emit({
+      role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId: origin },
+    });
+    const human = (postId: string, steerTargetRunId?: string) => ({
+      role: "user", __openclaw: { steerTargetRunId, senderId: "user-1",
+        transport: { channel: "mattermost", messageId: postId } },
+    });
+    const plan = (completed: number, count: number) =>
+      Array.from({ length: count }, (_, index) => ({ step: `Step ${index + 1}`,
+        status: index < completed ? "completed" as const : "pending" as const }));
+    const markdown = (revision: number) => `**Evidence checked at revision ${revision}**`;
+    const save = (runId: string, revision: number, completed: number, count = 5) =>
+      tool(runId, "progress_card", { plan: plan(completed, count), markdown: markdown(revision) }, { revision });
+    const expectCard = (status: string, completed: number, count = 5, revision?: number) => {
+      const card = f.posts.get("post-1");
+      expect(card?.root_id).toBe("thread-1");
+      expect(card?.props?.openclaw_task_progress).toMatchObject({ status, steps: plan(completed, count) });
+      expect(card?.message?.match(/^- \[x\] Step /gm) ?? []).toHaveLength(completed);
+      expect(card?.message?.match(/^- \[ \] Step /gm) ?? []).toHaveLength(count - completed);
+      if (revision) expect(card?.message).toContain(markdown(revision));
+    };
+    const inbound = (id: string) => ({ id, channel_id: "channel-1", user_id: "user-1" });
+    try {
+      const finishFirstExec = registerExec("run-1");
+      const finishSecondExec = registerExec("run-1");
+      await f.run(async ({ replyOptions }) => {
+        replyOptions?.onPreparedAgentRunStart?.({ runId: "run-1", transcriptStart: null });
+        tool("run-1", "progress_card", {}, { status: "skipped" });
+        const steerEntered = Promise.withResolvers<void>();
+        const cardCreated = Promise.withResolvers<void>();
+        const steered = f.run(async () => {
+          steerEntered.resolve();
+          await cardCreated.promise;
+          emit(human("steer"));
+          const steerSeq = seq;
+          save("run-1", 7, 1, 3);
+          emit(human("steer", "run-1"), steerSeq);
+          emit(human("steer"), steerSeq);
+        }, undefined, inbound("steer"));
+        await steerEntered.promise;
+        await replyOptions?.onPlanUpdate?.({ source: "openclaw", steps: plan(1, 3) });
+        cardCreated.resolve();
+        await steered;
+        save("run-1", 8, 1, 3);
+        yieldRun("run-1");
+      });
+      expectCard("in_progress", 1, 3);
+
+      wake("run-1");
+      yieldRun("run-2");
+      finishFirstExec();
+      await vi.advanceTimersByTimeAsync(0);
+      expectCard("in_progress", 1, 3);
+
+      let finishPriorExec = finishSecondExec;
+      for (const [run, origin, revision, completed, count] of [
+        ["run-3", "run-1", 9, 1, 4], ["run-4", "run-3", 10, 2, 4],
+        ["run-5", "run-4", 11, 3, 5], ["run-6", "run-5", 12, 4, 5],
+      ] as const) {
+        wake(origin);
+        save(run, revision, completed, count);
+        const finishExec = registerExec(run);
+        yieldRun(run);
+        finishPriorExec();
+        finishPriorExec = finishExec;
+        await vi.advanceTimersByTimeAsync(0);
+        expectCard("in_progress", completed, count, revision);
+      }
+      const writesBeforeFollowup = f.calls.length;
+      await f.run(async ({ replyOptions }) => {
+        replyOptions?.onPreparedAgentRunStart?.({ runId: "run-7", transcriptStart: null });
+        emit(human("followup"));
+        if (freshCard) await replyOptions?.onPlanUpdate?.({ source: "openclaw", steps: [
+          { step: "Independent checklist", status: "pending" },
+        ] });
+        yieldRun("run-7");
+      }, undefined, inbound("followup"));
+      expectCard("in_progress", 4, 5, 12);
+      expect(f.calls.slice(writesBeforeFollowup).some(call => call.path === "/posts/post-1/patch")).toBe(false);
+      if (freshCard) {
+        expect(f.posts.get("post-2")?.root_id).toBe("thread-1");
+        expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
+      }
+      if (followup === "fresh card without a final wake") {
+        finishPriorExec();
+        await vi.advanceTimersByTimeAsync(0);
+        expectCard("incomplete", 4, 5, 12);
+        expect(f.posts.get("post-1")?.message).toContain("Task progress · Incomplete");
+        expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
+        return;
+      }
+
+      if (!freshCard) {
+        wake("unknown-origin");
+        save("unrelated-wake", 100, 5);
+        await vi.advanceTimersByTimeAsync(0);
+        expectCard("in_progress", 4, 5, 12);
+      }
+      wake("run-6");
+      tool("run-8", "progress_card", { plan: plan(0, 1), markdown: "**Skipped update**" }, { status: "skipped" });
+      await vi.advanceTimersByTimeAsync(0);
+      expectCard("in_progress", 4, 5, 12);
+      save("run-8", 13, 5);
+      await vi.advanceTimersByTimeAsync(0);
+      expectCard("in_progress", 5, 5, 13);
+      if (freshCard) expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
+      await f.run(async ({ replyOptions }) => {
+        emit(human("queued"));
+        replyOptions?.onPreparedAgentRunStart?.({ runId: "run-9", transcriptStart: null });
+        save("run-9", 14, 0);
+      }, undefined, inbound("queued"));
+      finishPriorExec();
+      await vi.advanceTimersByTimeAsync(0);
+      expectCard("completed", 5, 5, 13);
+      expect(f.calls.filter(call => call.path.split("?")[0] === "/posts")).toHaveLength(freshCard ? 2 : 1);
+      if (freshCard) {
+        expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
+        expect(f.posts.get("post-2")?.message).not.toContain(markdown(13));
+      }
+    } finally {
+      bridge.stop();
     }
   });
 
