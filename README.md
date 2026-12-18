@@ -37,11 +37,11 @@ self-contained plugin artifact, then install that artifact into OpenClaw's
 managed plugin directory:
 
 ```bash
-mkdir -p .artifacts/releases/adapt-2026.12.13
+mkdir -p .artifacts/releases/adapt-2026.12.14
 npm run build
-npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.13
+npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.14
 openclaw plugins install \
-  ./.artifacts/releases/adapt-2026.12.13/openclaw-mattermost-custom-2026.12.13.tgz --force
+  ./.artifacts/releases/adapt-2026.12.14/openclaw-mattermost-custom-2026.12.14.tgz --force
 ```
 
 Do not use `plugins install --link` or add this source checkout to
@@ -114,7 +114,7 @@ Compared with the official plugin, this build preserves:
 - Channel/sender tool policies through the published host's shared policy pipeline.
 - Ordered attachment delivery across posts of up to ten files, including ordinary inbound replies.
 
-This artifact targets the published OpenClaw `2026.12.13` SDK and requires an
+This artifact targets the published OpenClaw `2026.12.14` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.12.1`; this does
 not establish the runtime version of an installed Gateway.
@@ -1025,13 +1025,14 @@ not consume that buffer. Automatic parent continuation uses the existing
 process-local ownership. A continuation never creates a card for an unadmitted
 turn or an accepted post with no usable identity. Final answers keep their
 separate delivery path.
-Automatic `sessions_send` notifications and runtime notices can retain
-observation while native-save projection is open. A committed successor in
-the exact parent incarnation must save a nonempty native `progress_card` with
-a positive revision. Exec work with a pending host receipt uses the recorded
-origin. An unrelated wake or ordinary human input closes any unbound exec
-candidate, while the recorded origin and any already admitted exec run remain
-eligible. Initial runtime notices leave the original callback writer intact.
+Automatic `sessions_send` notifications and runtime notices without an exec
+origin can retain observation while native-save projection is open. A
+committed successor in the exact parent incarnation must save a nonempty
+native `progress_card` with a positive revision. A notice with a named exec
+origin requires a matching pending host receipt. An unrelated wake or ordinary
+human input closes any unbound exec candidate, while the recorded origin and
+any already admitted exec run remain eligible. Initial runtime notices leave
+the original callback writer intact.
 
 When Core confirms a Mattermost steer by annotating the same committed input
 row with its target run, that run can keep writing the original card. This
@@ -1039,9 +1040,11 @@ also covers a steer whose Mattermost post arrived before the original card
 was published. Ordinary human input ends automatic native-save projection
 for the previous task.
 Pending exact exec work can still finish on its original post while a fresh
-task uses a separate card. If a fresh task starts and tracking of the older
-card ends without further exec or active child work, Mattermost marks the
-older card Incomplete and preserves its last checklist.
+task uses a separate card. If a distinct Mattermost run starts, the older card
+can finish when its last exec receipt settles, even if the new run has no card.
+The older card preserves its checklist and shows Failed or Cancelled for an
+unsuccessful receipt. If tracking stops while the card is still waiting and
+has no active child work, it shows Incomplete.
 
 In progress streaming mode, the host may offer its `adoptProgressDraft`
 capability on a waiting reply. The plugin transfers only a confirmed, bot-owned
@@ -1229,8 +1232,8 @@ The package build bundles plugin-owned TypeScript only. OpenClaw Plugin SDK,
 the plugin's declared runtime dependencies. This keeps OpenClaw core code and
 state migrations out of the plugin artifact.
 
-This release targets the published OpenClaw `2026.12.13` SDK and requires host
-and plugin API `>=2026.12.13`. Earlier hosts are not covered by this build's
+This release targets the published OpenClaw `2026.12.14` SDK and requires host
+and plugin API `>=2026.12.14`. Earlier hosts are not covered by this build's
 compatibility checks. The build verifies every emitted SDK subpath and named
 binding against the exact dev dependency in this checkout's `node_modules`;
 linked host checkouts and Gateway host overrides are not used.
@@ -1251,6 +1254,15 @@ upstream, review the official change first, then apply the equivalent source
 changes in this repo's `src/`. Recheck the downstream command, callback,
 reaction, and trigger-cap behavior when upstream touches the corresponding
 files.
+
+### OpenClaw 2026.12.14 adaptation
+
+This build advances the published SDK and fixes two task-card continuation
+cases. Exec wakes with a named origin can update only a card with the matching
+pending host receipt. A later Mattermost turn can end the old card when its
+last exec receipt settles, even when that turn has no card of its own. The
+[12.14 upstream review](docs/upstream-2026.12.14.md) covers the release and
+cross-channel audit.
 
 ### OpenClaw 2026.12.13 adaptation
 
@@ -1684,7 +1696,7 @@ shared Mattermost contract tests and the downstream behavior tests.
 ### Test status against the published npm SDK
 
 This repo builds and tests against the published `openclaw` npm package
-(`2026.12.13`), not the OpenClaw monorepo checkout. One category of tests
+(`2026.12.14`), not the OpenClaw monorepo checkout. One category of tests
 behaves differently from the monorepo for that reason:
 
 - Ten suites import test-only Plugin SDK subpaths (`channel-test-helpers`,

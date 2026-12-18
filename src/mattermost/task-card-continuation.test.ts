@@ -15,7 +15,8 @@ const yieldedEnd = { phase: "end", yielded: true, livenessState: "paused", stopR
 async function fixture(options: { noPlan?: boolean; noChildren?: boolean; missingId?: boolean; yielded?: boolean; allCompleted?: boolean; childRunning?: boolean;
   progress?: { explanation?: string; markdown?: string }; adopted?: boolean;
   execRunId?: string;
-  execReceipt?: Promise<"completed" | "failed" | "cancelled" | "skipped"> } = {}) {
+  execReceipt?: Promise<"completed" | "failed" | "cancelled" | "skipped">;
+  initialExecReceipt?: Promise<"completed"> } = {}) {
   const request = vi.fn<MattermostClient["request"]>(async () => (options.missingId ? { message: "accepted" } : { id: "original-card" }) as never);
   const client: MattermostClient = {
     baseUrl: "https://mattermost.example.com", apiBaseUrl: "https://mattermost.example.com/api/v4",
@@ -26,7 +27,8 @@ async function fixture(options: { noPlan?: boolean; noChildren?: boolean; missin
   const agentListeners = new Set<Parameters<Events["onAgentEvent"]>[0]>();
   const events = {
     getPendingExecContinuations: ({ runId }: { runId: string }) =>
-      options.execReceipt && (!options.execRunId || options.execRunId === runId)
+      options.initialExecReceipt && runId === "original-run" ? [options.initialExecReceipt]
+        : options.execReceipt && (!options.execRunId || options.execRunId === runId)
         ? [options.execReceipt] : [],
     onSessionTranscriptUpdate: (listener: (update: Update) => void) => {
       listeners.add(listener); return () => { listeners.delete(listener); };
@@ -302,8 +304,10 @@ describe("native session-card projection after automatic input", () => {
     "keeps the retained card fenced against %s during an exec handoff",
     async (boundary) => {
       const receipt = Promise.withResolvers<"completed">();
+      const initial = Promise.withResolvers<"completed">();
       const f = await fixture({ yielded: true, noChildren: true, execRunId: "first-wake",
-        execReceipt: boundary === "missing receipt" ? undefined : receipt.promise });
+        execReceipt: boundary === "missing receipt" ? undefined : receipt.promise,
+        initialExecReceipt: initial.promise });
       const wake = (runId: string) => f.emit({
         role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId },
       });
@@ -314,11 +318,12 @@ describe("native session-card projection after automatic input", () => {
       };
       try {
         await f.finish();
-        wake("older-run");
+        wake("original-run");
         f.emit(nativeSave("first-wake", false));
         f.emit({ role: "toolResult", __openclaw: { runId: "first-wake" },
           toolName: "sessions_yield", isError: false, details: { status: "yielded" } });
         f.end("first-wake", yieldedEnd);
+        initial.resolve("completed");
         await drain();
         const writes = f.request.mock.calls.length;
         if (boundary === "foreign exec") {
@@ -351,7 +356,8 @@ describe("native session-card projection after automatic input", () => {
   );
 
   it.each(["empty", "visible"] as const)("settles an admitted exec wake on an exact %s final message receipt", async (disposition) => {
-    const f = await fixture({ yielded: true, noChildren: true });
+    const initial = Promise.withResolvers<"completed">();
+    const f = await fixture({ yielded: true, noChildren: true, initialExecReceipt: initial.promise });
     const runId = "exec-wake";
     const terminalReceipt = { runId, sessionId: target.sessionId, sourceReplyDelivered: true,
       terminalDisposition: disposition === "visible" ? "visible" : "not-visible",
@@ -360,8 +366,11 @@ describe("native session-card projection after automatic input", () => {
       terminalReply: { disposition }, terminalReceipt };
     try {
       await f.finish();
-      f.emit({ role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId: "older-run" } });
+      f.emit({ role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId: "original-run" } });
       f.emit(nativeSave(runId));
+      await drain();
+      const writes = f.request.mock.calls.length;
+      const noteLifecycle = vi.spyOn(f.card, "noteAgentEvent");
       for (const unproven of [
         { executionSettled: false },
         { terminalReply: { disposition: "visible" },
@@ -374,8 +383,13 @@ describe("native session-card projection after automatic input", () => {
         f.end(runId, { ...lifecycle, ...unproven });
         await drain();
         expect(f.message()).toContain("Task progress · In progress");
+        expect(f.request.mock.calls).toHaveLength(writes);
+        expect(noteLifecycle).not.toHaveBeenCalled();
       }
       f.end(runId, lifecycle);
+      await drain();
+      expect(noteLifecycle).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ runId, data: lifecycle }));
+      initial.resolve("completed");
       await drain();
       expect(f.message()).toContain("Task progress · Completed");
       expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
@@ -399,6 +413,55 @@ describe("native session-card projection after automatic input", () => {
       expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
     } finally { f.bridge.stop(); }
   });
+
+  it("matches a buffered second wake after replay discovers its pending receipt", async () => {
+    const initial = Promise.withResolvers<"completed">();
+    const second = Promise.withResolvers<"completed">();
+    const f = await fixture({ yielded: true, noChildren: true, initialExecReceipt: initial.promise,
+      execRunId: "first-wake", execReceipt: second.promise });
+    const wake = (runId: string) => f.emit({
+      role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId },
+    });
+    try {
+      wake("original-run");
+      f.emit(nativeSave("first-wake", false));
+      f.emit({ role: "toolResult", __openclaw: { runId: "first-wake" },
+        toolName: "sessions_yield", isError: false, details: { status: "yielded" } });
+      f.end("first-wake", yieldedEnd);
+      wake("first-wake");
+      f.emit(nativeSave("second-wake"));
+      initial.resolve("completed");
+      await drain();
+      expect(f.message()).not.toContain("Product checks");
+
+      await f.finish();
+      await drain();
+      expect(f.message()).toContain("Task progress · In progress");
+      expect(f.message()).toContain("- [x] Wait for notifier");
+      expect(f.message()).not.toContain("Check fresh handoff");
+      second.resolve("completed");
+      await drain();
+      expect(f.message()).toContain("Task progress · Completed");
+      expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
+    } finally { f.bridge.stop(); }
+  });
+
+  it.each([["skipped", "Incomplete"], ["failed", "Failed"], ["cancelled", "Cancelled"]] as const)(
+    "ends an unadopted card on a %s exec receipt after a card-free turn", async (outcome, status) => {
+      const receipt = Promise.withResolvers<typeof outcome>();
+      const f = await fixture({ yielded: true, noChildren: true, execRunId: "original-run", execReceipt: receipt.promise });
+      try {
+        await f.finish();
+        f.bridge.retireSession(target.sessionKey)?.("card-free-run");
+        f.emit({ role: "user", content: [] });
+        expect(f.message()).toContain("Task progress · In progress");
+        receipt.resolve(outcome);
+        await drain();
+        expect(f.message()).toContain(`Task progress · ${status}`);
+        expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
+      } finally { f.bridge.stop(); }
+    },
+  );
 
   it("fences a pending exec card on human input without releasing a retained draft", async () => {
     const receipt = Promise.withResolvers<"failed">();

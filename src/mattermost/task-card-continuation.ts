@@ -25,7 +25,7 @@ type ExecContinuation = {
   outcome: ExecOutcome;
   admittedWake?: boolean;
 };
-type ExecInput = ExecContinuation | "foreign";
+type ExecInput = ExecContinuation | { unclaimedOrigin: string } | "foreign";
 type MattermostSource = { postId: string; senderId: string };
 type InitialSteer = { senderId: string; row?: { id: string; seq: number }; confirmed?: boolean };
 const OWNER_TTL_MS = 24 * 60 * 60 * 1_000;
@@ -90,8 +90,8 @@ function readExecOrigin(message: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-function hasPendingExecOrigin(exec: ExecContinuation | undefined, runId: string | undefined): boolean {
-  if (!exec || !runId) return false;
+function hasPendingExecOrigin(exec: ExecContinuation | undefined, runId: string): boolean {
+  if (!exec) return false;
   for (const origin of exec.pending.values()) if (origin === runId) return true;
   return false;
 }
@@ -125,7 +125,7 @@ type Owner = {
   active: boolean;
   seq: number;
   input?: { sourceSessionKey?: string; seq: number; requireSave?: boolean; candidateRunId?: string;
-    exec?: boolean; execWake?: boolean; restart?: boolean; restartOriginRunId?: string;
+    exec?: boolean; restart?: boolean; restartOriginRunId?: string;
     pendingSteers?: Map<string, number>; planSeq?: number; transcriptProjections?: string[] };
   exec?: ExecContinuation;
   execClosed?: boolean;
@@ -146,6 +146,7 @@ type Owner = {
   releasing?: boolean;
   trackingEnded?: boolean;
   superseded?: boolean;
+  distinctTurnStarted?: boolean;
 };
 
 function waitingForInitialSteer(owner: Owner): boolean {
@@ -295,12 +296,14 @@ export function createMattermostTaskCardContinuation(params: {
         if (exec.pending.size) return;
       }
       const yielded = owner.runId !== undefined && owner.yieldedRunId === owner.runId;
-      if (owner.superseded && (yielded || !exec.admittedWake)) {
+      const trackingReplaced = owner.superseded || (owner.distinctTurnStarted && !hasHostCustody(owner));
+      const unsuccessful = exec.outcome === "failed" || exec.outcome === "cancelled";
+      if (trackingReplaced && !unsuccessful && (yielded || !exec.admittedWake)) {
         owner.card.suspendContinuation(true);
         await owner.card.finishTracking(isCurrent);
-      } else if (yielded) {
+      } else if (yielded && !(trackingReplaced && unsuccessful)) {
         return;
-      } else if (!owner.nativeProjection && !exec.admittedWake) {
+      } else if (!trackingReplaced && !owner.nativeProjection && !exec.admittedWake) {
         owner.exec = undefined;
         owner.execClosed = true;
         owner.card.suspendContinuation(true);
@@ -352,7 +355,7 @@ export function createMattermostTaskCardContinuation(params: {
     const event = runId ? owner.lifecycle.get(runId) : undefined;
     if (!runId || !event) return;
     const receipt = record(event.data.terminalReceipt);
-    const hostContinuation = owner.input?.execWake || owner.input?.restart;
+    const hostContinuation = owner.input?.exec || owner.input?.restart;
     const successfulTools = hostContinuation && event.data.executionSettled === true &&
       receipt?.runId === runId && receipt.sessionId === owner.sessionId &&
       Array.isArray(receipt.successfulToolNames) ? receipt.successfulToolNames : [];
@@ -428,9 +431,12 @@ export function createMattermostTaskCardContinuation(params: {
     if (!provisionalAbort) owner.seq = update.messageSeq;
     if (message.role === "user") {
       const provenance = record(message.provenance);
-      const execOrigin = readExecOrigin(message);
-      const exec = execInput ? execInput === owner.exec : hasPendingExecOrigin(owner.exec, execOrigin);
-      if (execInput === "foreign" || !exec && owner.exec && isAutomaticInput(message)) {
+      // Replay can discover a successor receipt while processing an earlier
+      // buffered wake. An origin already owned by another card stays foreign.
+      const exec = execInput !== undefined && (execInput === owner.exec ||
+        (typeof execInput === "object" && "unclaimedOrigin" in execInput &&
+          hasPendingExecOrigin(owner.exec, execInput.unclaimedOrigin)));
+      if (!exec && (execInput !== undefined || owner.exec && isAutomaticInput(message))) {
         // An intervening input ends an unbound wake window. A run that already
         // proved its place in this chain keeps its committed writes.
         if (owner.input && !(owner.input.exec && owner.runId)) resetInput(owner);
@@ -442,7 +448,7 @@ export function createMattermostTaskCardContinuation(params: {
         const closedExecInput = owner.execClosed && provenance?.sourceTool === "exec";
         resetInput(owner, !owner.exec || exec);
         if (exec || (!owner.exec && !closedExecInput)) {
-          owner.input = { seq: update.messageSeq, requireSave: true, exec, execWake: Boolean(execOrigin) };
+          owner.input = { seq: update.messageSeq, requireSave: true, exec };
         }
         return;
       }
@@ -684,22 +690,15 @@ export function createMattermostTaskCardContinuation(params: {
     if (!owner.ready || waitingForInitialSteer(owner)) {
       if (message?.role === "user") {
         const provenance = record(message.provenance);
-        const execOrigin = readExecOrigin(message);
-        const exec = execInput ? execInput === owner.exec : hasPendingExecOrigin(owner.exec, execOrigin);
-        if (execInput === "foreign" || !exec && owner.exec && isAutomaticInput(message)) {
+        const exec = execInput !== undefined && execInput === owner.exec;
+        if (!exec && (execInput !== undefined || owner.exec && isAutomaticInput(message))) {
           if (owner.bufferingContinuation) bufferObservation(owner, { update, execInput });
           return;
         }
         if (exec || owner.nativeProjection && isAutomaticInput(message)) {
           // The original callback remains the writer until finishInitial. Runtime
           // notices must not erase retention or consume its tool-heavy transcript.
-          if (provenance?.kind === "internal_system" && !owner.bufferingContinuation) {
-            if (execOrigin && execOrigin === owner.initialRunId) {
-              observeExec(owner, execOrigin);
-            }
-            if (!execOrigin || (owner.exec && !hasPendingExecOrigin(owner.exec, execOrigin))) return;
-            execInput = owner.exec;
-          }
+          if (!exec && provenance?.kind === "internal_system" && !owner.bufferingContinuation) return;
         } else if (!provenance || provenance.kind === "external_user") {
           fenceHumanInput(owner);
           return;
@@ -731,12 +730,20 @@ export function createMattermostTaskCardContinuation(params: {
     const candidates = [...owners].filter(owner => owner.sessionKey === update.target.sessionKey);
     const message = record(update.message);
     const execOrigin = message?.role === "user" ? readExecOrigin(message) : undefined;
-    const execOwner = execOrigin && candidates.find(owner =>
-      owner.active && matchesTarget(owner) && hasPendingExecOrigin(owner.exec, execOrigin));
+    const execOwner = execOrigin && candidates.find(owner => {
+      if (!owner.active || !matchesTarget(owner)) return false;
+      if (execOrigin === owner.initialRunId) observeExec(owner, execOrigin);
+      return hasPendingExecOrigin(owner.exec, execOrigin);
+    });
     for (const owner of candidates) {
       if (!owner.active) continue;
       if (!matchesTarget(owner)) retire(owner);
-      else consumeTranscript(owner, update, execOwner ? execOwner === owner ? owner.exec : "foreign" : undefined);
+      else {
+        let execInput: ExecInput | undefined;
+        if (execOwner) execInput = execOwner === owner ? owner.exec : "foreign";
+        else if (execOrigin) execInput = { unclaimedOrigin: execOrigin };
+        consumeTranscript(owner, update, execInput);
+      }
     }
   });
   const unsubscribeAgent = params.events.onAgentEvent((event: AgentEvent) => {
@@ -834,6 +841,7 @@ export function createMattermostTaskCardContinuation(params: {
           if (owner.active && !owner.input?.restart) {
             fenceHumanInput(owner);
             if (owner.exec) {
+              owner.distinctTurnStarted = true;
               if (owner.usedRuns.size < MAX_PENDING) owner.usedRuns.add(nextRunId);
               finishExec(owner, owner.exec);
               continue;

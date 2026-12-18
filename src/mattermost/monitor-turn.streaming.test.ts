@@ -646,8 +646,10 @@ describe("Mattermost monitor streaming boundaries", () => {
     const target = { agentId: "main", sessionId: "test-session",
       sessionKey: "agent:main:mattermost:channel:channel-1:thread:thread-1" };
     if (prepared) f.monitor.core.agent.session.getSessionEntry = () => undefined;
+    const initialExec = Promise.withResolvers<"completed">();
     const getPendingExecContinuations = vi.fn((scope: typeof target & { runId: string }) =>
-      scope.runId === "first-exec-wake" ? [receipt.promise] : []);
+      scope.runId === "first-exec-wake" ? [receipt.promise]
+        : scope.runId === "original-run" ? [initialExec.promise] : []);
     const events: Events & { getPendingExecContinuations: typeof getPendingExecContinuations } = {
       getPendingExecContinuations,
       onSessionTranscriptUpdate: (listener) => {
@@ -715,13 +717,14 @@ describe("Mattermost monitor streaming boundaries", () => {
       }
     };
     const firstWake = () => {
-      wake("preceding-inbound-run");
+      wake("original-run");
       savePlan("first-exec-wake", 1, 13);
       if (surface !== "nested") {
         tool("first-exec-wake", "exec", { background: true },
           { status: "running", sessionId: "process-2" });
       }
       yieldRun("first-exec-wake");
+      initialExec.resolve("completed");
     };
     try {
       await f.run(async ({ replyOptions }) => {
@@ -785,8 +788,12 @@ describe("Mattermost monitor streaming boundaries", () => {
     }
   });
 
-  it.each(["plain follow-up", "fresh card", "fresh card without a final wake"] as const)("keeps direct exec continuation isolated with %s", async (followup) => {
-    const freshCard = followup !== "plain follow-up";
+  it.each([
+    { freshCard: false, finalWake: true },
+    { freshCard: true, finalWake: true },
+    { freshCard: false, finalWake: false },
+    { freshCard: true, finalWake: false },
+  ])("keeps direct exec continuation isolated (fresh card: $freshCard, final wake: $finalWake)", async ({ freshCard, finalWake }) => {
     vi.useFakeTimers();
     const f = fixture("off");
     type Events = MattermostMonitorContext["core"]["events"];
@@ -927,21 +934,22 @@ describe("Mattermost monitor streaming boundaries", () => {
         expect(f.posts.get("post-2")?.root_id).toBe("thread-1");
         expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
       }
-      if (followup === "fresh card without a final wake") {
+      wake("unknown-origin");
+      save("unrelated-wake", 100, 5);
+      await vi.advanceTimersByTimeAsync(0);
+      expectCard("in_progress", 4, 5, 12);
+      if (freshCard) expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
+
+      if (!finalWake) {
         finishPriorExec();
         await vi.advanceTimersByTimeAsync(0);
         expectCard("incomplete", 4, 5, 12);
         expect(f.posts.get("post-1")?.message).toContain("Task progress · Incomplete");
-        expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
+        if (freshCard) expect(f.posts.get("post-2")?.message).toContain("- [ ] Independent checklist");
+        expect(f.calls.filter(call => call.path.split("?")[0] === "/posts")).toHaveLength(freshCard ? 2 : 1);
         return;
       }
 
-      if (!freshCard) {
-        wake("unknown-origin");
-        save("unrelated-wake", 100, 5);
-        await vi.advanceTimersByTimeAsync(0);
-        expectCard("in_progress", 4, 5, 12);
-      }
       wake("run-6");
       tool("run-8", "progress_card", { plan: plan(0, 1), markdown: "**Skipped update**" }, { status: "skipped" });
       await vi.advanceTimersByTimeAsync(0);
