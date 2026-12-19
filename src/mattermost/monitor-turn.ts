@@ -85,6 +85,7 @@ type MattermostInboundTurnParams = {
   historyKey: string | null;
   historyLimit: number;
   channelHistories: Map<string, HistoryEntry[]>;
+  capturedHistory: NonNullable<NonNullable<ChannelInboundTurnPlan["history"]>["capturedEntries"]>;
   pinnedMainDmOwner: string | null;
   turnAdoptionLifecycle?: MattermostIngressLifecycle;
   reactionLifecycleStore: MattermostReactionLifecycleStore;
@@ -1101,6 +1102,7 @@ export async function dispatchMattermostInboundTurn(
                 isGroup: Boolean(historyKey),
                 historyKey: historyKey ?? undefined,
                 historyMap: channelHistories,
+                capturedEntries: params.capturedHistory,
                 limit: historyLimit,
               },
               dispatcherOptions,

@@ -427,6 +427,12 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
           ]
         : [],
     );
+    const selectedHistory = new Set(historyKey ? turnHistories.get(historyKey) : []);
+    const capturedHistory = historyKey
+      ? createChannelHistoryWindow({ historyMap: channelHistories })
+          .capture({ historyKey, limit: historyLimit })
+          .filter(({ entry }) => selectedHistory.has(entry))
+      : [];
     let combinedBody = body;
     if (historyKey) {
       const channelHistory = createChannelHistoryWindow({ historyMap: turnHistories });
@@ -514,6 +520,7 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
       historyKey,
       historyLimit,
       channelHistories,
+      capturedHistory,
       pinnedMainDmOwner,
       turnAdoptionLifecycle,
       reactionLifecycleStore,

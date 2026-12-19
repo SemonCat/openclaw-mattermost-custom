@@ -920,8 +920,6 @@ export async function createMattermostDirectChannelWithRetry(
       // with it, so clamp the base instead of letting the floor win.
       minDelayMs: Math.min(initialDelayMs, maxDelayMs),
       maxDelayMs,
-      // Full jitter (uniform [delay, 2*delay) with maxDelayMs applied after
-      // the draw) preserves the schedule pinned by client.retry.test.ts.
       jitter: "full",
       shouldRetry: (err) => isRetryableError(err as Error),
       onRetry: (info) => onRetry?.(info.attempt, info.delayMs, info.err as Error),

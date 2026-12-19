@@ -237,6 +237,7 @@ function fixture(
       rawText,
       ctxPayload: eventPlan.finalizeContext({ Body: rawText, RawBody: rawText }),
       channelHistories: new Map(),
+      capturedHistory: [],
       historyKey: null,
       historyLimit: 0,
       pinnedMainDmOwner: null,

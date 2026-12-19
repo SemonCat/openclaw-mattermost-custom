@@ -142,8 +142,7 @@ describe("createMattermostDirectChannelWithRetry", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
     const retryCall = onRetry.mock.calls[0];
     expect(retryCall?.[0]).toBe(1);
-    expect(retryCall?.[1]).toBeGreaterThanOrEqual(10);
-    expect(retryCall?.[1]).toBeLessThanOrEqual(20);
+    expect(retryCall?.[1]).toBe(10);
     expect(retryCall?.[2]).toBeInstanceOf(Error);
     expect((retryCall?.[2] as Error | undefined)?.message).toContain("Too many requests");
   });
@@ -362,24 +361,24 @@ describe("createMattermostDirectChannelWithRetry", () => {
 
     const client = createMockClient();
 
-    await resolveRetryRun(
-      createMattermostDirectChannelWithRetry(client, ["user-1", "user-2"], {
-        maxRetries: 3,
-        initialDelayMs: 100,
-        maxDelayMs: 1000,
-        onRetry: (attempt, delayMs) => {
-          delays.push(delayMs);
-        },
-      }),
-    );
-
-    expect(delays).toHaveLength(2);
-    // First retry: exponentialDelay = 100ms, jitter = 0-100ms, total = 100-200ms
-    expect(delays[0]).toBeGreaterThanOrEqual(100);
-    expect(delays[0]).toBeLessThanOrEqual(200);
-    // Second retry: exponentialDelay = 200ms, jitter = 0-200ms, total = 200-400ms
-    expect(delays[1]).toBeGreaterThanOrEqual(200);
-    expect(delays[1]).toBeLessThanOrEqual(400);
+    const run = createMattermostDirectChannelWithRetry(client, ["user-1", "user-2"], {
+      maxRetries: 3,
+      initialDelayMs: 100,
+      maxDelayMs: 1000,
+      onRetry: (_attempt, delayMs) => delays.push(delayMs),
+    });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(mockFetch).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(delays[0]).toBe(100);
+    expect(delays[1]).toBeGreaterThanOrEqual(100);
+    expect(delays[1]).toBeLessThanOrEqual(200);
+    await vi.advanceTimersByTimeAsync(delays[1]! - 1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(run).resolves.toMatchObject({ id: "dm-channel-delay" });
+    expect(mockFetch).toHaveBeenCalledTimes(3);
   });
 
   it("respects maxDelayMs cap", async () => {

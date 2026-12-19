@@ -2,6 +2,7 @@
 import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
 import { resolveStableChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
 import { resolveChannelGroupRequireMention } from "openclaw/plugin-sdk/channel-policy";
+import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MattermostAccountConfig } from "../types.js";
 import { resolveMattermostAccount } from "./accounts.js";
@@ -295,5 +296,30 @@ describe("Mattermost bot-owned thread mention policy", () => {
       ],
     });
     expect(fixture.request).toHaveBeenCalledOnce();
+  });
+
+  it("clears only selected posts when newer room messages arrive before a reply finishes", async () => {
+    const fixture = setup({ historyLimit: 4, replyToMode: "off" });
+    const receive = (id: string, create_at: number, message: string) =>
+      fixture.receive({ id, root_id: "", create_at, message });
+    await receive("earlier", 1, "earlier note");
+    await receive("ahead", 3, "ahead of the request");
+    await receive("request", 2, "@bot summarize");
+    expect(dispatch).toHaveBeenCalledOnce();
+    const turn = dispatch.mock.calls[0]![1];
+    expect(turn.ctxPayload.InboundHistory).toEqual([
+      expect.objectContaining({ messageId: "earlier" }),
+    ]);
+    await receive("later", 4, "during the reply");
+    createChannelHistoryWindow({ historyMap: turn.channelHistories }).clear({
+      historyKey: turn.historyKey,
+      limit: turn.historyLimit,
+      capturedEntries: turn.capturedHistory,
+    });
+    await receive("next", 5, "@bot summarize again");
+    expect(dispatch.mock.calls[1]![1].ctxPayload.InboundHistory).toEqual([
+      expect.objectContaining({ messageId: "ahead" }),
+      expect.objectContaining({ messageId: "later" }),
+    ]);
   });
 });
