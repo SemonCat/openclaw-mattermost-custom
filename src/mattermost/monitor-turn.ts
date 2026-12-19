@@ -58,6 +58,7 @@ import {
   type MattermostReactionLifecycleStore,
   type MattermostTurnReactionGateFacts,
 } from "./monitor-turn-reactions.js";
+import { createActivityReader } from "./task-card-activity.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
 import { buildMattermostPostIdentityProps, findMattermostManualRestartTask } from "./post-identity.js";
 import { restoreMattermostTaskMessage } from "./task-progress-projection.js";
@@ -249,6 +250,17 @@ export async function dispatchMattermostInboundTurn(
     }, taskRequester),
     claimResultPost: async () => await claimResultPost?.(),
     onSettled: stopAgentEvents,
+    resolveChild: (sessionKey, runId) => {
+      const parentId = initialRunSessionId ?? continuationSessionId ?? core.agent.session.getSessionEntry({
+        agentId: route.agentId, sessionKey: thread.sessionKey,
+      })?.sessionId;
+      const entry = core.agent.session.getSessionEntry({ sessionKey });
+      if (!parentId || !entry?.sessionId || entry.spawnedBy !== thread.sessionKey ||
+          entry.spawnedBySessionId !== parentId) return;
+      registerContinuation();
+      return { sessionKey, sessionId: entry.sessionId, runId, label: entry.label,
+        status: readVisibleWorkSessionStatus(entry.status) };
+    },
     log: monitor.logVerboseMessage,
   });
   const registerContinuation = () => {
@@ -336,32 +348,15 @@ export async function dispatchMattermostInboundTurn(
     parentSessionId: string;
     events: MattermostTaskProgressAgentEvent[];
   }>();
-  unsubscribeAgentEvents =
-    core.events?.onAgentEvent?.((evt) => {
-      const pending = evt.sessionKey ? pendingChildren.get(evt.sessionKey) : undefined;
-      if (pending && evt.stream === "lifecycle") {
-        // Preserve the admission-to-cleanup window without retaining tool/prose
-        // traffic. An overflowing candidate loses authority rather than freshness.
-        if (pending.events.length >= 32) pendingChildren.delete(pending.sessionKey);
-        else pending.events.push(evt);
-      }
-      taskProgressCard.noteAgentEvent(evt);
-    }) ?? (() => {});
   // An already_pending receipt proves earlier child work, not a yield by this
   // turn. Retain its run identity; public session metadata has no active run id.
-  const unsubscribePendingChildren = core.events?.onSessionTranscriptUpdate?.((update) => {
-    if (!initialRunId || update.target.agentId !== route.agentId ||
-        update.target.sessionKey !== thread.sessionKey) return;
-    const message = record(update.message);
-    const details = record(message?.details);
-    if (message?.role !== "toolResult" || message.toolName !== "sessions_yield" ||
-        message.isError !== false || record(message.__openclaw)?.runId !== initialRunId ||
-        details?.status !== "already_pending" || !Array.isArray(details.pendingChildren)) return;
+  const notePendingChildren = (details: Record<string, unknown> | undefined, sessionId?: string) => {
+    if (!sessionId || details?.status !== "already_pending" || !Array.isArray(details.pendingChildren)) return;
     try {
       const parent = core.agent.session.getSessionEntry({
         agentId: route.agentId, sessionKey: thread.sessionKey,
       });
-      if (!parent?.sessionId || parent.sessionId !== update.target.sessionId) return;
+      if (!parent?.sessionId || parent.sessionId !== sessionId) return;
       for (const value of details.pendingChildren) {
         const child = record(value);
         if (child?.state !== "running" || typeof child.childSessionKey !== "string" ||
@@ -381,6 +376,41 @@ export async function dispatchMattermostInboundTurn(
     } catch (error: unknown) {
       monitor.logVerboseMessage(`mattermost pending work identity unavailable: ${String(error)}`);
     }
+  };
+  const readActivity = createActivityReader();
+  unsubscribeAgentEvents =
+    core.events?.onAgentEvent?.((evt) => {
+      const deliveryKey = (evt as { deliverySessionKey?: string }).deliverySessionKey;
+      const parentId = initialRunSessionId ?? continuationSessionId;
+      if (initialRunId && evt.runId === initialRunId && evt.agentId === route.agentId &&
+          (evt.sessionKey ?? deliveryKey) === thread.sessionKey && (!evt.sessionId || !parentId || evt.sessionId === parentId)) {
+        if (evt.stream === "tool" && evt.data.phase === "result" && evt.data.name === "sessions_yield" &&
+            evt.data.isError === false && record(evt.data.result)?.isError !== true) {
+          notePendingChildren(record(record(evt.data.result)?.details), evt.sessionId ?? parentId);
+        }
+        const activity = readActivity(evt);
+        if (activity) {
+          void taskProgressCard.noteActivity(initialRunId, activity).catch(error =>
+            monitor.logVerboseMessage(`mattermost task activity unavailable: ${String(error)}`));
+        }
+      }
+      const pending = evt.sessionKey ? pendingChildren.get(evt.sessionKey) : undefined;
+      if (pending && evt.stream === "lifecycle") {
+        // Preserve the admission-to-cleanup window without retaining tool/prose
+        // traffic. An overflowing candidate loses authority rather than freshness.
+        if (pending.events.length >= 32) pendingChildren.delete(pending.sessionKey);
+        else pending.events.push(evt);
+      }
+      taskProgressCard.noteAgentEvent(evt);
+    }) ?? (() => {});
+  const unsubscribePendingChildren = core.events?.onSessionTranscriptUpdate?.((update) => {
+    if (!initialRunId || update.target.agentId !== route.agentId ||
+        update.target.sessionKey !== thread.sessionKey) return;
+    const message = record(update.message);
+    const details = record(message?.details);
+    if (message?.role !== "toolResult" || message.toolName !== "sessions_yield" ||
+        message.isError !== false || record(message.__openclaw)?.runId !== initialRunId) return;
+    notePendingChildren(details, update.target.sessionId);
   }) ?? (() => {});
   if (agentEventsShouldStop) {
     stopAgentEvents();

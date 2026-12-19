@@ -174,3 +174,17 @@ test('plugin registers a dedicated task renderer and includes its CSS in the shi
     assert.match(browser.OpenClawTaskProgressCSS, /prefers-reduced-motion/);
     assert.match(browser.OpenClawTaskProgressCSS, /center-channel-color/);
 });
+
+test('shows processes beside subagents with independent status and no process links', () => {
+    const post = makePost();
+    const card = post.props.openclaw_task_progress;
+    card.processes = [{label: 'Compile fonts', status: 'running', url: 'https://private.example'},
+        {label: 'Verify', status: 'failed'}];
+    card.hidden_processes = 2;
+    const tree = renderCard(React, post, String);
+    assert.match(text(tree), /Subagents · 1 running · 4 processes/);
+    assert.match(text(tree), /SubagentsBuild simulator · RunningProcessesCompile fonts · RunningVerify · Failed2 additional processes/);
+    assert.equal(nodes(tree, (n) => n.tag === 'a').length, 1);
+    card.processes[0].status = 'unexpected';
+    assert.equal(readCard(post), null);
+});

@@ -956,6 +956,15 @@ create a durable card. Cleanup-only discovery cannot create a card after a final
 Card API failures are isolated from final-answer delivery and use bounded create
 fallback to avoid duplicate posts.
 
+The same card lists background processes reported as running by `exec` and
+subagents admitted by the parent session. Processes use the tool's display title
+or a numbered fallback. The card shows up to five processes, active first, and
+counts additional entries. It omits commands, output and process identifiers.
+Process queries update only known entries. When a run's continuation receipts
+all agree and match the number of tracked processes, the card applies that
+outcome to the group. Otherwise it drops unresolved rows after settlement.
+Processes alone cannot create a card or complete a checklist step.
+
 A normal progress reply may describe work spawned by an earlier turn. A successful,
 same-run `sessions_yield` result with `already_pending` can identify those active
 children for an existing card, after exact parent and child session-incarnation
@@ -1017,7 +1026,10 @@ pending receipts.
 The bridge applies matching successful native `progress_card` saves, including
 direct calls, calls through a wrapper, and committed nested tool records.
 Direct calls require a matching successful result with a positive saved
-revision. Saves can update Markdown, replace the checklist, or change its
+revision. Core may persist text-only tool results without broadcasting a
+transcript row. The bridge also matches live tool results to committed calls
+in the admitted run and records pending exec origins at yield, before a sibling
+wake can replace that input. Saves can update Markdown, replace the checklist, or change its
 length. Transcript finalization usually joins a committed terminal assistant
 with its native lifecycle receipt. A clean yield uses the strict
 successful-pause lifecycle and proof that `sessions_yield` succeeded.
@@ -1082,9 +1094,9 @@ answers keep their own delivery path.
 
 ### Styled progress cards on web and desktop
 
-The optional `openclaw-stream` companion 0.5.0 in [companion/](companion/README.md)
+The optional `openclaw-stream` companion 0.5.1 in [companion/](companion/README.md)
 renders matching bordered Progress and Activity cards with compact theme-aware
-headers. Progress keeps optional Plan then Subagents sections, visible plan and
+headers. Progress supports optional Plan, Subagents and Processes sections, visible plan and
 child counts, blue completion checks, a spinning current step, terminal
 status, subtask links, and the last update time. It follows the Mattermost theme,
 supports narrow web layouts and reduced motion, and works with either REST or

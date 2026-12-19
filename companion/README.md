@@ -27,6 +27,8 @@ the root OpenClaw npm artifact does not include it.
 
 ## Task progress cards
 
+Version 0.5.1 adds background processes to the task card and its collapsed summary.
+
 Version 0.5.0 presents one durable Plan + Subagents card and a matching compact
 Activity card. Admitted children are visible without a plan; child-only cards use
 `subagent_progress` and upgrade in place when a real plan arrives. The collapsed
@@ -140,7 +142,7 @@ GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org go test ./server
 GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org node scripts/package.mjs
 ```
 
-The package script writes `companion/build/openclaw-stream-0.4.2.tar.gz`
+The package script writes `companion/build/openclaw-stream-0.5.1.tar.gz`
 relative to the Git repository root. It includes
 Linux amd64/arm64 and macOS amd64/arm64 server binaries plus the web bundle.
 Install the archive through Mattermost's normal plugin administration flow.

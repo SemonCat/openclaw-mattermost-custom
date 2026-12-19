@@ -569,11 +569,17 @@ describe("Mattermost monitor streaming boundaries", () => {
           params.replyOptions?.onPreparedAgentRunStart?.({ runId: "progress-run", transcriptStart: null });
           await params.replyOptions?.onPlanUpdate?.({ source: "openclaw",
             steps: outcome === "completed" ? steps.map(({ step }) => ({ step, status: "completed" })) : steps });
-          transcript({ role: "toolResult", __openclaw: { runId: "progress-run" },
-            toolName: "sessions_yield", isError: false, content: [],
-            details: { status: "already_pending", pendingChildren: [{
-              childSessionKey: child, runId: "child-run", state: "running", wakeArmed: true,
-            }] } });
+          const details = { status: "already_pending", pendingChildren: [{
+            childSessionKey: child, runId: "child-run", state: "running", wakeArmed: true,
+          }] };
+          if (outcome === "continue") {
+            for (const listener of agents) listener({ agentId: "main", sessionKey: parent,
+              runId: "progress-run", stream: "tool", data: { name: "sessions_yield", phase: "result",
+                isError: false, toolCallId: "yield", result: { details } } });
+          } else {
+            transcript({ role: "toolResult", __openclaw: { runId: "progress-run" },
+              toolName: "sessions_yield", isError: false, content: [], details });
+          }
           if (outcome === "restarted-child" || outcome === "settled-during-publish") {
             lifecycle("successor-child-run", child, { phase: "start" });
           }
@@ -642,6 +648,8 @@ describe("Mattermost monitor streaming boundaries", () => {
     { beforeCleanup: false, surface: "wrapped", prepared: false },
     { beforeCleanup: false, surface: "wrapped", prepared: true },
     { beforeCleanup: false, surface: "direct", prepared: true },
+    { beforeCleanup: false, surface: "live", prepared: true },
+    { beforeCleanup: true, surface: "live", prepared: true },
   ])("updates the yielded task card across separated exec wakes (before cleanup: $beforeCleanup, save: $surface, prepared session: $prepared)", async ({ beforeCleanup, surface, prepared }) => {
     vi.useFakeTimers();
     const f = fixture("off");
@@ -683,13 +691,27 @@ describe("Mattermost monitor streaming boundaries", () => {
       const id = `${runId}-${name}`;
       emit({ role: "assistant", __openclaw: { runId }, stopReason: "toolUse",
         content: [{ type: "toolCall", id, name, arguments: args }] });
+      if (surface === "live") {
+        for (const listener of agents) listener({
+          ...target, runId, stream: "tool", seq: messageSeq, ts: Date.now(),
+          data: { phase: "start", name, toolCallId: id, args },
+        });
+        // Core persists text-only tool results without broadcasting their rows.
+        for (const listener of agents) listener({
+          agentId: target.agentId, deliverySessionKey: target.sessionKey, runId,
+          stream: "tool", seq: messageSeq, ts: Date.now(),
+          data: { phase: "result", name, toolCallId: id, isError: false, result: { content, details } },
+        } as Parameters<typeof listener>[0]);
+        messageSeq++;
+        return;
+      }
       emit({ role: "toolResult", __openclaw: { runId }, toolName: name, toolCallId: id,
         isError: false, content, details });
     };
     const yieldRun = (runId: string) => {
       if (surface !== "nested") tool(runId, "sessions_yield", {}, { status: "yielded" });
       emit({ role: "assistant", __openclaw: { runId }, stopReason: "aborted",
-        content: [{ type: "text", text: "" }], errorMessage: "Agent run aborted" }, runId);
+        content: [{ type: "text", text: "" }], errorMessage: surface === "live" ? undefined : "Agent run aborted" }, runId);
       messageSeq -= 1;
       lifecycle(runId, { phase: "finishing", stopReason: "aborted", aborted: false });
       lifecycle(runId, { phase: "end", executionSettled: true, stopReason: "end_turn",
@@ -712,8 +734,8 @@ describe("Mattermost monitor streaming boundaries", () => {
             scopeId: runId, afterEntryId: null, startOrder: 0, parentToolCallId: `${runId}-wrapper`,
             toolCallId: `${runId}-progress`, startedAt: 1, timestamp: 1,
             input: args, isError: false, result: { content: [], details } }, timestamp: 1 });
-      } else if (surface === "direct") {
-        tool(runId, "progress_card", args, details);
+      } else if (surface === "direct" || surface === "live") {
+        tool(runId, "progress_card", { ...args, markdown: `Saved revision ${revision}` }, details);
       } else {
         const descriptor = { id: "openclaw:core:progress_card", name: "progress_card", source: "openclaw" };
         const content = [{ type: "text", text: `Progress card updated (rev ${revision}, ${completed}/2 done)` }];
@@ -726,7 +748,7 @@ describe("Mattermost monitor streaming boundaries", () => {
       wake("original-run");
       savePlan("first-exec-wake", 1, 13);
       if (surface !== "nested") {
-        tool("first-exec-wake", "exec", { background: true },
+        tool("first-exec-wake", "exec", { title: "Check scheduled run", command: "private command" },
           { status: "running", sessionId: "process-2" });
       }
       yieldRun("first-exec-wake");
@@ -742,6 +764,12 @@ describe("Mattermost monitor streaming boundaries", () => {
           : null;
         replyOptions?.onPreparedAgentRunStart?.({ runId: "original-run", transcriptStart });
         await replyOptions?.onPlanUpdate?.({ source: "openclaw", steps: [...plan(0)] });
+        if (surface === "live") {
+          tool("original-run", "exec", { title: "Build candidate" },
+            { status: "running", sessionId: "process-1", tail: "private output" });
+          await vi.advanceTimersByTimeAsync(0);
+          expect(f.posts.get("post-1")?.message).toContain("Build candidate · Running");
+        }
         yieldRun("original-run");
         if (beforeCleanup) firstWake();
       });
@@ -752,6 +780,13 @@ describe("Mattermost monitor streaming boundaries", () => {
       const intermediateCard = f.posts.get("post-1")?.message;
       expect(intermediateCard).toContain("Task progress · In progress");
       expect(intermediateCard).toContain("- [x] Deploy candidate");
+      if (surface === "live") {
+        expect(intermediateCard).toContain("Saved revision 13");
+        expect(intermediateCard).toContain("##### Processes");
+        expect(intermediateCard).toContain("Check scheduled run · Running");
+        expect(intermediateCard).toContain("Build candidate · Completed");
+        expect(JSON.stringify(f.posts.get("post-1"))).not.toMatch(/private command|private output|process-1|process-2/);
+      }
 
       emit({ role: "user", provenance: { kind: "inter_session", sourceChannel: "internal",
         sourceTool: "subagent_settle", sourceSessionKey: "agent:main:subagent:settled-child" } });
@@ -779,6 +814,7 @@ describe("Mattermost monitor streaming boundaries", () => {
 
       expect(f.posts.get("post-1")?.message).toContain("Task progress · Completed");
       expect(f.posts.get("post-1")?.message).toContain("- [x] Verify scheduled run");
+      if (surface === "live") expect(f.posts.get("post-1")?.message).toContain("Check scheduled run · Completed");
       expect(getPendingExecContinuations).toHaveBeenCalledWith({ ...target, runId: "first-exec-wake" });
       expect(f.posts.get("post-2")?.message).toBe("Scheduled run verified.");
       const writes = f.calls.filter(call => call.path.startsWith("/posts"));
@@ -1113,6 +1149,52 @@ describe("Mattermost monitor streaming boundaries", () => {
         work_sessions: [], work_session_counts: { running: 0 },
       });
     }
+  });
+
+  it("shows admitted children and background processes independently on the existing plan", async () => {
+    vi.useFakeTimers();
+    const f = fixture("off");
+    const parent = "agent:main:mattermost:channel:channel-1:thread:thread-1";
+    const child = "agent:reviewer:subagent:review";
+    f.monitor.core.agent.session.getSessionEntry = ({ sessionKey }) => {
+      if (sessionKey === parent) return { sessionId: "test-session" } as never;
+      return { sessionId: "child-session", spawnedBy: parent,
+        spawnedBySessionId: sessionKey === child ? "test-session" : "foreign",
+        label: "Review fonts", status: "running" } as never;
+    };
+    type Events = MattermostMonitorContext["core"]["events"];
+    let emit!: Parameters<Events["onAgentEvent"]>[0];
+    f.monitor.core.events = { onAgentEvent(listener) { emit = listener; return () => {}; },
+      onSessionTranscriptUpdate: () => () => {} };
+    const result = (name: string, details: unknown, extra = {}) => emit({
+      agentId: "main", sessionKey: parent, runId: "parent", stream: "tool",
+      data: { name, phase: "result", toolCallId: name, result: { details }, isError: false, ...extra },
+    });
+    await f.run(async ({ replyOptions }) => {
+      replyOptions?.onPreparedAgentRunStart?.({ runId: "parent", transcriptStart: null });
+      result("exec", { status: "running", sessionId: "hidden" }, { hideFromChannelProgress: true });
+      result("exec", { status: "running", sessionId: "a" });
+      result("exec", { status: "running", sessionId: "a" });
+      result("exec", { status: "running", sessionId: "b" });
+      result("sessions_spawn", { status: "accepted", childSessionKey: "foreign", runId: "wrong" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.posts.size).toBe(0);
+      await replyOptions?.onPlanUpdate?.({ steps: [{ step: "Publish", status: "in_progress" }] });
+      result("sessions_spawn", { status: "accepted", childSessionKey: child, runId: "reviewer" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.posts.get("post-1")?.message).toContain("Review fonts · Running");
+      result("process", { sessions: [{ sessionId: "a", status: "failed" },
+        { sessionId: "b", status: "completed", exitReason: "manual-cancel" },
+        { sessionId: "other", status: "completed", name: "unrelated" }] });
+      emit({ sessionKey: child, runId: "reviewer", stream: "lifecycle", data: { phase: "end" } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.posts.get("post-1")?.props?.openclaw_task_progress).toMatchObject({
+        status: "in_progress", work_sessions: [{ label: "Review fonts", status: "completed" }],
+        processes: [{ label: "Background process 2", status: "cancelled" },
+          { label: "Background process 1", status: "failed" }],
+      });
+    });
+    expect(f.posts.size).toBe(1);
   });
 
   it("resolves cross-agent creation in the child key's owning store", async () => {

@@ -238,3 +238,18 @@ func TestNativeTaskStaleProjectionAndExplicitEdits(t *testing.T) {
 		t.Fatal("projection mutated persisted props")
 	}
 }
+
+func TestNativeProcessesAndChildren(t *testing.T) {
+	p, _ := newTestPlugin()
+	post := mobilePost()
+	card := post.Props["openclaw_task_progress"].(map[string]any)
+	card["processes"] = []any{map[string]any{"label": "Compile fonts", "status": "running"}}
+	stored, _ := p.MessageWillBePosted(nil, post)
+	projected := wirePost(p.MessagesWillBeConsumed([]*model.Post{stored})[0])
+	raw, _ := json.Marshal(projected.Props["attachments"])
+	for _, expected := range []string{"Child", "Processes", "▶ Compile fonts · Running", "Subagents · 1 running · 1 process"} {
+		if !strings.Contains(string(raw), expected) {
+			t.Fatalf("missing %s in %s", expected, raw)
+		}
+	}
+}

@@ -17,14 +17,19 @@ var taskHeading = regexp.MustCompile(`^#### Task progress · (In progress|Comple
 var taskMarkdown = regexp.MustCompile("([\\\\`*_{}\\[\\]()<>!|#~])")
 
 type mobileTask struct {
-	Version     int            `json:"version"`
-	Source      string         `json:"source_message"`
-	Title       string         `json:"title"`
-	Explanation string         `json:"explanation"`
-	Status      string         `json:"status"`
-	Hidden      int            `json:"hidden_work_sessions"`
-	Counts      map[string]int `json:"work_session_counts"`
-	Steps       []struct {
+	Version         int            `json:"version"`
+	Source          string         `json:"source_message"`
+	Title           string         `json:"title"`
+	Explanation     string         `json:"explanation"`
+	Status          string         `json:"status"`
+	Hidden          int            `json:"hidden_work_sessions"`
+	Counts          map[string]int `json:"work_session_counts"`
+	HiddenProcesses int            `json:"hidden_processes"`
+	Processes       []struct {
+		Label  string `json:"label"`
+		Status string `json:"status"`
+	} `json:"processes"`
+	Steps []struct {
 		Step   string `json:"step"`
 		Status string `json:"status"`
 	} `json:"steps"`
@@ -87,7 +92,7 @@ func (p *Plugin) nativeTask(post *model.Post) *mobileTask {
 			}
 		}
 	}
-	for key, required := range map[string]string{"steps": "step", "work_sessions": "label"} {
+	for key, required := range map[string]string{"steps": "step", "work_sessions": "label", "processes": "label"} {
 		if rows, ok := payload[key].([]any); ok {
 			for _, row := range rows {
 				value, ok := propertyMap(row)
@@ -107,6 +112,7 @@ func (p *Plugin) nativeTask(post *model.Post) *mobileTask {
 	}
 	if json.Unmarshal(raw, &card) != nil || card.Version != 1 || len(card.Source) > 65536 ||
 		!taskHeading.MatchString(card.Source) || len(card.Title) > 1500 || len(card.Explanation) > 6000 ||
+		len(card.Processes) > 5 || card.HiddenProcesses < 0 || card.HiddenProcesses > 64 ||
 		len(card.Steps) > 50 || len(card.Work) > 5 || card.Hidden < 0 || card.Hidden > 1_000_000 {
 		return nil
 	}
@@ -127,6 +133,11 @@ func (p *Plugin) nativeTask(post *model.Post) *mobileTask {
 	}
 	for _, step := range card.Steps {
 		if len(step.Step) > 1500 || !oneOf(step.Status, "pending", "in_progress", "completed") {
+			return nil
+		}
+	}
+	for _, process := range card.Processes {
+		if len(process.Label) > 480 || !oneOf(process.Status, "running", "completed", "failed", "cancelled") {
 			return nil
 		}
 	}
@@ -274,10 +285,19 @@ func nativeTaskSummary(card *mobileTask) string {
 			counts[work.Status]++
 		}
 	}
+	processCount := len(card.Processes) + card.HiddenProcesses
+	if processCount > 0 && len(card.Work) > 0 {
+		parts = append(parts, "Subagents")
+	}
 	for _, status := range []string{"running", "queued", "completed", "failed", "cancelled"} {
 		if counts[status] > 0 {
 			parts = append(parts, fmt.Sprintf("%d %s", counts[status], status))
 		}
+	}
+	if processCount == 1 {
+		parts = append(parts, "1 process")
+	} else if processCount > 1 {
+		parts = append(parts, fmt.Sprintf("%d processes", processCount))
 	}
 	if len(parts) == 0 {
 		return "Work in progress"
@@ -336,6 +356,16 @@ func nativeTaskAttachment(card *mobileTask) map[string]any {
 	}
 	if card.Hidden > 0 {
 		fields = append(fields, map[string]any{"short": false, "value": fmt.Sprintf("%d additional subtasks tracked", card.Hidden)})
+	}
+	for i, process := range card.Processes {
+		field := map[string]any{"short": false, "value": symbol(process.Status) + " " + plain(process.Label) + " · " + labels[process.Status]}
+		if i == 0 {
+			field["title"] = "Processes"
+		}
+		fields = append(fields, field)
+	}
+	if card.HiddenProcesses > 0 {
+		fields = append(fields, map[string]any{"short": false, "value": fmt.Sprintf("%d additional processes tracked", card.HiddenProcesses)})
 	}
 	summary := nativeTaskSummary(card)
 	if !active {

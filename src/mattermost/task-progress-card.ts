@@ -2,6 +2,7 @@
 import { isChannelPartialDeliveryError } from "openclaw/plugin-sdk/channel-inbound";
 import type { AgentPlanStep } from "openclaw/plugin-sdk/channel-outbound";
 import { sliceUtf16Safe } from "openclaw/plugin-sdk/text-utility-runtime";
+import type { CardActivity, ProcessRow } from "./task-card-activity.js";
 import {
   createMattermostPost,
   updateMattermostPost,
@@ -92,6 +93,7 @@ type MattermostTaskProgressSnapshot = {
   explanation?: string;
   steps: AgentPlanStep[];
   workSessions?: MattermostTaskProgressWorkSession[];
+  processes?: ProcessRow[];
   status: MattermostTaskProgressStatus;
   terminalNote?: string;
 };
@@ -318,7 +320,7 @@ function escapeMarkdownLabel(value: string): string {
   return value.replace(/([\\[\]()*_`~])/gu, "\\$1");
 }
 
-function renderWorkSessionLine(session: MattermostTaskProgressWorkSession): string {
+function renderWorkSessionLine(session: Pick<MattermostTaskProgressWorkSession, "url" | "label" | "status" | "progress">): string {
   const escapedLabel = escapeMarkdownLabel(session.label);
   const label = session.url ? `[${escapedLabel}](${session.url})` : escapedLabel;
   switch (session.status) {
@@ -409,6 +411,10 @@ export function renderMattermostTaskProgressCard(
       lines.push(`- _${hiddenCount} additional ${hiddenCount === 1 ? "subtask" : "subtasks"} tracked_`);
     }
   }
+  if (snapshot.processes?.length) {
+    lines.push("", "##### Processes", ...snapshot.processes.slice(0, 5).map(renderWorkSessionLine));
+    if (snapshot.processes.length > 5) lines.push(`- _${snapshot.processes.length - 5} additional processes tracked_`);
+  }
   return lines.join("\n");
 }
 
@@ -464,6 +470,7 @@ export function createMattermostTaskProgressCard(params: {
   postProps?: Record<string, unknown>;
   claimResultPost?: () => Promise<string | undefined>;
   onSettled?: () => void;
+  resolveChild?: (sessionKey: string, runId: string) => MattermostVisibleWorkSession | undefined;
   log: (message: string) => void;
 }) {
   let postProps = params.postProps;
@@ -490,6 +497,8 @@ export function createMattermostTaskProgressCard(params: {
   let taskPostId: string | undefined;
   let writeTail = Promise.resolve(true);
   const workSessions = new Map<string, MattermostTaskProgressWorkSession>();
+  const processes = new Map<string, ProcessRow & { runId: string }>();
+  let processNumber = 0;
 
   const logFailure = (operation: "create" | "handoff" | "update", error: unknown) => {
     if (diagnosticLogs >= MAX_DIAGNOSTIC_LOGS) {
@@ -500,10 +509,14 @@ export function createMattermostTaskProgressCard(params: {
   };
 
   const publishLatest = async (): Promise<boolean> => {
-    const snapshot = latestSnapshot;
-    if (!snapshot || snapshot.revision <= publishedRevision) {
+    if (!latestSnapshot || latestSnapshot.revision <= publishedRevision) {
       return Boolean(taskPostId);
     }
+    const rows = [...processes.values()].reverse()
+      .filter(row => latestSnapshot?.status === "in_progress" || row.status !== "running")
+      .sort((a, b) => Number(b.status === "running") - Number(a.status === "running"))
+      .map(({ label, status }) => ({ label, status }));
+    const snapshot = { ...latestSnapshot, processes: rows };
     const message = renderMattermostTaskProgressCard(snapshot);
     const kind = snapshot.hasPlan === false ? "subagent_progress" : "task_progress";
     const identity = postProps?.openclaw_mattermost;
@@ -518,6 +531,7 @@ export function createMattermostTaskProgressCard(params: {
         explanation: renderExplanation(snapshot),
         status: snapshot.status,
         steps: snapshot.steps,
+        ...(rows.length ? { processes: rows.slice(0, 5), hidden_processes: Math.max(0, rows.length - 5) } : {}),
         work_sessions: (snapshot.workSessions ?? [])
           .slice(0, MAX_RENDERED_WORK_SESSIONS)
           .map(({ label, url, status, progress }) => ({ label, url, status, progress })),
@@ -693,8 +707,61 @@ export function createMattermostTaskProgressCard(params: {
     });
   };
 
-  return {
+  const publishProcesses = () => {
+    if (!latestSnapshot || latestSnapshot.revision === 0 || latestSnapshot.status !== "in_progress") return;
+    latestSnapshot = { ...latestSnapshot, revision: ++nextRevision };
+    void schedulePublish();
+  };
+
+  const card = {
     postId: () => taskPostId,
+    noteActivity: async (runId: string, activity: CardActivity) => {
+      if (activeRunId !== runId || parentFinished) return;
+      if (activity.kind === "child") {
+        try {
+          const session = params.resolveChild?.(activity.sessionKey, activity.runId);
+          if (session) await card.noteVisibleWorkSessions([session]);
+        } catch (error) {
+          params.log(`mattermost child activity unavailable: ${String(error)}`);
+        }
+        return;
+      }
+      if (activity.kind === "process") {
+        if (processes.has(activity.id)) return;
+        if (processes.size >= 64) {
+          const oldest = [...processes].find(([, row]) => row.status !== "running");
+          if (!oldest) return;
+          processes.delete(oldest[0]);
+        }
+        processNumber++;
+        const label = normalizeBoundedSingleLine(activity.title, MAX_WORK_LABEL_CHARS)?.replaceAll("@", "＠") ||
+          `Background process ${processNumber}`;
+        processes.set(activity.id, { runId, label, status: "running" });
+      } else {
+        let changed = false;
+        for (const exit of activity.exits) {
+          const row = processes.get(exit.id);
+          if (row?.status !== "running") continue;
+          row.status = exit.status;
+          changed = true;
+        }
+        if (!changed) return;
+      }
+      publishProcesses();
+    },
+    settleProcesses: (runId: string, outcomes: readonly string[]) => {
+      // Host receipts have no process id. Never map parallel exits by order.
+      const cohort = [...processes].filter(([, row]) => row.runId === runId);
+      if (!cohort.length) return;
+      const status = outcomes[0];
+      const uniform = cohort.length === outcomes.length && outcomes.every(outcome => outcome === status);
+      for (const [id, row] of cohort) {
+        if (row.status !== "running") continue;
+        if (uniform && (status === "completed" || status === "failed" || status === "cancelled")) row.status = status;
+        else processes.delete(id);
+      }
+      publishProcesses();
+    },
     hasProgress: () => Boolean(latestSnapshot),
     hasWorkSession: (sessionKey: string) => workSessions.has(sessionKey),
     ownsChildActivity: (itemId?: string) => Boolean(itemId &&
@@ -1040,4 +1107,5 @@ export function createMattermostTaskProgressCard(params: {
       if (!hasActiveWorkSessions()) settle();
     },
   };
+  return card;
 }

@@ -22,6 +22,8 @@
         const card = post.props?.openclaw_task_progress;
         // Mattermost's Go plugin RPC round trip encodes empty arrays as null.
         const steps = card?.steps === null ? [] : card?.steps;
+        const processes = card?.processes ?? [];
+        const hiddenProcesses = card?.hidden_processes ?? 0;
         const workSessions = card?.work_sessions === null ? [] : card?.work_sessions;
         if (identity?.version !== 1 || !['task_progress', 'subagent_progress'].includes(identity.kind) ||
             identity.channelId !== post.channel_id ||
@@ -33,6 +35,10 @@
             !Array.isArray(steps) || steps.length > 50 ||
             (identity.kind === 'subagent_progress' && steps.length > 0) ||
             !steps.every((step) => typeof step?.step === 'string' && stepStatuses.has(step.status)) ||
+            !Array.isArray(processes) || processes.length > 5 ||
+            !processes.every((row) => typeof row?.label === 'string' && row.label.length <= 120 &&
+                ['running', 'completed', 'failed', 'cancelled'].includes(row.status)) ||
+            !Number.isSafeInteger(hiddenProcesses) || hiddenProcesses < 0 || hiddenProcesses > 64 ||
             !Array.isArray(workSessions) || workSessions.length > 5 ||
             !workSessions.every((work) => typeof work?.label === 'string' &&
                 workStatuses.has(work.status) &&
@@ -65,7 +71,7 @@
         const counts = card.work_session_counts;
         if (counts !== undefined && (!counts || !['queued', 'running', 'completed', 'failed', 'cancelled']
             .every((key) => Number.isSafeInteger(counts[key]) && counts[key] >= 0))) return null;
-        return {...card, status, steps, work_sessions: workSessions, hasPlan: identity.kind === 'task_progress'};
+        return {...card, status, steps, processes, work_sessions: workSessions, hasPlan: identity.kind === 'task_progress'};
     }
 
     function renderCard(React, post, markdown) {
@@ -90,6 +96,12 @@
         const childSummary = ['running', 'queued', 'completed', 'failed', 'cancelled']
             .filter((status) => counts[status])
             .map((status) => `${counts[status]} ${status}`).join(' · ');
+
+        const processCount = card.processes.length + (card.hidden_processes || 0);
+        const activitySummary = [
+            childSummary && (processCount ? `Subagents · ${childSummary}` : childSummary),
+            processCount ? `${processCount} ${processCount === 1 ? 'process' : 'processes'}` : '',
+        ].filter(Boolean).join(' · ');
 
         function icon(status) {
             const spinning = active && ['in_progress', 'running'].includes(status);
@@ -124,7 +136,7 @@
                 h('span', {className: `oc-task-status oc-task-status--${card.status}`}, labels[card.status]),
                 card.hasPlan || !active || !childSummary
                     ? h('span', {className: 'oc-task-summary', role: 'status'}, summary) : null,
-                childSummary ? h('span', {className: 'oc-task-child-summary'}, childSummary) : null,
+                activitySummary ? h('span', {className: 'oc-task-child-summary'}, activitySummary) : null,
                 h('span', {className: 'oc-card-hint', 'aria-hidden': true})),
             !card.hasPlan && card.explanation ? h('section', {className: 'oc-task-section'},
                 h('div', {className: 'oc-task-explanation'}, markdown(card.explanation))) : null,
@@ -141,6 +153,12 @@
                 h('ul', {className: 'oc-task-list'}, ...card.work_sessions.map(workRow)),
                 card.hidden_work_sessions ? h('p', {className: 'oc-task-overflow'},
                     `${card.hidden_work_sessions} additional subtasks tracked`) : null) : null,
+            card.processes.length ? h('section', {className: 'oc-task-section'},
+                h('h4', {className: 'oc-task-subtitle'}, 'Processes'),
+                h('ul', {className: 'oc-task-list'}, ...card.processes.map(({label, status}, index) =>
+                    workRow({label, status}, index))),
+                card.hidden_processes ? h('p', {className: 'oc-task-overflow'},
+                    `${card.hidden_processes} additional processes tracked`) : null) : null,
             updated ? h('footer', {className: 'oc-task-footer'},
                 'Updated ', h('time', {dateTime: updated.toISOString(), title: updated.toLocaleString()},
                     updated.toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'}))) : null);

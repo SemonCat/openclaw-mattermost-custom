@@ -1,5 +1,6 @@
 // Account-scoped ownership of committed task continuation and verified restart attachment.
 import { projectProgressCardChannelUpdate } from "openclaw/plugin-sdk/agent-harness-runtime";
+import { createActivityReader, type CardActivity } from "./task-card-activity.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
 import type { createMattermostTaskProgressCard, MattermostTaskProgressAgentEvent, MattermostTaskProgressPlan } from "./task-progress-card.js";
 import { isMattermostTaskProgressYieldedWaiting } from "./task-progress-card.js";
@@ -10,7 +11,8 @@ type AgentEvent = Parameters<Parameters<Events["onAgentEvent"]>[0]>[0] & {
 };
 type TranscriptUpdate = Parameters<Parameters<Events["onSessionTranscriptUpdate"]>[0]>[0];
 type Card = ReturnType<typeof createMattermostTaskProgressCard>;
-type PendingObservation = { update: TranscriptUpdate; execInput?: ExecInput } |
+type LiveReceipt = { runId: string; toolCallId: string; name: "progress_card" | "sessions_yield" };
+type PendingObservation = LiveReceipt | { runId: string; activity: CardActivity } | { update: TranscriptUpdate; execInput?: ExecInput } |
   { runId: string; plan: MattermostTaskProgressPlan };
 type ExecOutcome = "completed" | "failed" | "cancelled" | "skipped";
 type ExecReceipt = Promise<ExecOutcome>;
@@ -21,6 +23,7 @@ type ExecContinuationEvents = {
 };
 type ExecContinuation = {
   observed: Set<ExecReceipt>;
+  outcomes: Map<string, ExecOutcome[]>;
   pending: Map<ExecReceipt, string>;
   outcome: ExecOutcome;
   admittedWake?: boolean;
@@ -126,6 +129,7 @@ type Owner = {
   seq: number;
   input?: { sourceSessionKey?: string; seq: number; requireSave?: boolean; candidateRunId?: string;
     exec?: boolean; restart?: boolean; restartOriginRunId?: string;
+    earlySaves?: Map<string, string>;
     pendingSteers?: Map<string, number>; planSeq?: number; transcriptProjections?: string[] };
   exec?: ExecContinuation;
   execClosed?: boolean;
@@ -133,8 +137,10 @@ type Owner = {
   runId?: string;
   usedRuns: Set<string>;
   calls: Map<string, { plan: MattermostTaskProgressPlan; direct: boolean }>;
+  readActivity: ReturnType<typeof createActivityReader>;
   pending: PendingObservation[];
   bufferingContinuation: boolean;
+  replaying?: boolean;
   terminalRunId?: string;
   yieldedRunId?: string;
   lifecycle: Map<string, MattermostTaskProgressAgentEvent>;
@@ -212,7 +218,7 @@ export function createMattermostTaskCardContinuation(params: {
     if (owners.size >= MAX_OWNERS) retire(owners.values().next().value!);
     const owner: Owner = { ...input, ready: false, active: true, seq: -1, generation: 0, nativeProjection: true,
       usedRuns: new Set(input.initialRunId ? [input.initialRunId] : []), calls: new Map(),
-      pending: [], bufferingContinuation: false, lifecycle: new Map(), tail: Promise.resolve(),
+      readActivity: createActivityReader(), pending: [], bufferingContinuation: false, lifecycle: new Map(), tail: Promise.resolve(),
       timer: setTimeout(() => retire(owner), OWNER_TTL_MS) };
     owner.timer.unref?.();
     owners.add(owner);
@@ -332,10 +338,18 @@ export function createMattermostTaskCardContinuation(params: {
       const { agentId, sessionId, sessionKey } = owner;
       const receipts = params.events.getPendingExecContinuations({ agentId, sessionId, sessionKey, runId });
       if (!receipts.length) return;
-      const exec = owner.exec ??= { observed: new Set(), pending: new Map(), outcome: "skipped" };
+      const exec = owner.exec ??= { observed: new Set(), pending: new Map(), outcomes: new Map(), outcome: "skipped" };
       const settle = (receipt: ExecReceipt, outcome: ExecOutcome) => {
         if (!owner.active || owner.exec !== exec) return;
         exec.pending.delete(receipt);
+        const outcomes = exec.outcomes.get(runId) ?? [];
+        outcomes.push(outcome);
+        exec.outcomes.set(runId, outcomes);
+        if (!hasPendingExecOrigin(exec, runId)) {
+          owner.tail = owner.tail.then(() => {
+            if (owner.active && owner.exec === exec) owner.card.settleProcesses(runId, outcomes);
+          });
+        }
         if (outcome === "cancelled" || exec.outcome !== "cancelled" &&
             (outcome === "failed" || exec.outcome === "skipped")) exec.outcome = outcome;
         finishExec(owner, exec);
@@ -351,6 +365,7 @@ export function createMattermostTaskCardContinuation(params: {
     }
   };
   const finishCommitted = (owner: Owner) => {
+    if (owner.replaying) return;
     const runId = owner.runId;
     const event = runId ? owner.lifecycle.get(runId) : undefined;
     if (!runId || !event) return;
@@ -409,6 +424,35 @@ export function createMattermostTaskCardContinuation(params: {
       if (isCurrent()) retire(owner);
     });
   };
+  const consumeActivity = (owner: Owner, runId: string, activity: CardActivity) => {
+    if (owner.input && owner.runId === runId) queue(owner, () => owner.card.noteActivity(runId, activity));
+  };
+  const noteYield = (owner: Owner, runId: string) => {
+    owner.yieldedRunId = runId;
+    // Capture sibling origins before another wake can replace this input.
+    if (owner.input?.exec || owner.input?.restart) observeExec(owner, runId);
+  };
+  const consumeReceipt = (owner: Owner, receipt: LiveReceipt) => {
+    const { runId, toolCallId, name } = receipt;
+    if (!owner.input || owner.runId && owner.runId !== runId) return;
+    if (name === "progress_card" && !owner.calls.has(toolCallId) && owner.input.exec) {
+      // Live completion can precede the committed assistant broadcast. Only a
+      // matching direct call in this wake can consume the saved revision.
+      const early = owner.input.earlySaves ??= new Map();
+      if (early.size < MAX_PENDING) early.set(toolCallId, runId);
+      return;
+    }
+    if (runId !== owner.runId) return;
+    if (name === "sessions_yield") {
+      noteYield(owner, runId);
+    } else {
+      const pending = owner.calls.get(toolCallId);
+      if (!pending?.direct) return;
+      owner.calls.delete(toolCallId);
+      queuePlan(owner, runId, pending.plan);
+    }
+    finishCommitted(owner);
+  };
   const consume = (owner: Owner, update: TranscriptUpdate, execInput?: ExecInput) => {
     const message = record(update.message);
     if (!message) return;
@@ -423,7 +467,7 @@ export function createMattermostTaskCardContinuation(params: {
     // The host can retract the empty abort emitted during yield and reuse its sequence.
     const provisionalAbort = terminalAssistant && message.stopReason === "aborted" &&
       (message.errorMessage === "Agent run aborted" ||
-        message.errorMessage == null && owner.yieldedRunId === rowRunId) &&
+        message.errorMessage == null && (owner.yieldedRunId === rowRunId || !owner.input)) &&
       Array.isArray(message.content) && message.content.every((value) => {
         const block = record(value);
         return block?.type === "text" && block.text === "";
@@ -501,7 +545,10 @@ export function createMattermostTaskCardContinuation(params: {
         const args = record(block.arguments);
         const pendingPlan = readPlan(direct ? args : args?.id === PROGRESS_TOOL_ID ? args.args : undefined);
         if (pendingPlan && owner.calls.size < MAX_PENDING) {
-          owner.calls.set(block.id, { plan: pendingPlan, direct });
+          if (direct && owner.input.earlySaves?.get(block.id) === rowRunId) {
+            owner.input.earlySaves.delete(block.id);
+            plan = pendingPlan;
+          } else owner.calls.set(block.id, { plan: pendingPlan, direct });
         }
       }
     } else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
@@ -547,7 +594,7 @@ export function createMattermostTaskCardContinuation(params: {
     }
     if (message.role === "toolResult" && message.toolName === "sessions_yield" &&
         message.isError === false && details?.status === "yielded") {
-      owner.yieldedRunId = rowRunId;
+      noteYield(owner, rowRunId);
     }
     // Public top-level runId is emitted only for a committed terminal assistant.
     if (terminalAssistant) {
@@ -563,11 +610,16 @@ export function createMattermostTaskCardContinuation(params: {
     finishCommitted(owner);
   };
   const drainObservations = (owner: Owner) => {
+    owner.replaying = true;
     for (const observation of owner.pending.splice(0)) {
       if (!owner.active) break;
       if ("plan" in observation) consumeNativePlan(owner, observation.runId, observation.plan);
+      else if ("activity" in observation) consumeActivity(owner, observation.runId, observation.activity);
+      else if ("toolCallId" in observation) consumeReceipt(owner, observation);
       else consume(owner, observation.update, observation.execInput);
     }
+    owner.replaying = false;
+    if (owner.active && !owner.input?.restart) finishCommitted(owner);
   };
   const drainInitialObservations = (owner: Owner) => {
     if (!owner.ready || waitingForInitialSteer(owner)) return;
@@ -766,6 +818,32 @@ export function createMattermostTaskCardContinuation(params: {
         owner.card.noteAgentEvent(event);
       }
       const restart = owner.input;
+      if (event.stream === "tool" && (event.sessionKey ?? event.deliverySessionKey) === owner.sessionKey &&
+          event.agentId === owner.agentId && (!event.sessionId || event.sessionId === owner.sessionId)) {
+        const buffering = !owner.ready || waitingForInitialSteer(owner) || restart?.pendingSteers?.size;
+        const canBuffer = owner.bufferingContinuation || restart?.candidateRunId === event.runId;
+        if (event.runId !== owner.initialRunId && (buffering ? canBuffer : owner.runId === event.runId)) {
+          const activity = owner.readActivity(event);
+          if (activity) {
+            if (buffering) bufferObservation(owner, { runId: event.runId, activity });
+            else consumeActivity(owner, event.runId, activity);
+          }
+        }
+        const { name, phase, toolCallId, isError } = event.data;
+        const result = record(event.data.result);
+        if (phase !== "result" || typeof toolCallId !== "string" || !toolCallId || isError !== false ||
+            result?.isError === true || !(name === "progress_card" && savedRevision(result) ||
+              name === "sessions_yield" && record(result?.details)?.status === "yielded")) continue;
+        if (event.runId === owner.initialRunId) {
+          if (!owner.ready && name === "sessions_yield") observeExec(owner, event.runId);
+          continue;
+        }
+        const receipt = { runId: event.runId, name, toolCallId } satisfies LiveReceipt;
+        if (buffering) {
+          if (canBuffer) bufferObservation(owner, receipt);
+        } else consumeReceipt(owner, receipt);
+        continue;
+      }
       if (restart?.restart && (event.sessionKey ?? event.deliverySessionKey) === owner.sessionKey &&
           (event.sessionId === undefined || event.sessionId === owner.sessionId) &&
           event.agentId === owner.agentId && event.runId === restart.candidateRunId &&

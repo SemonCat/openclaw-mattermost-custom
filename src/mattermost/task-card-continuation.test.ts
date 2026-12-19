@@ -414,6 +414,64 @@ describe("native session-card projection after automatic input", () => {
     } finally { f.bridge.stop(); }
   });
 
+  it.each(["before", "after"])("tracks parallel wakes with a live save %s the committed call", async (order) => {
+    const original = Promise.withResolvers<"completed">();
+    const branch = Promise.withResolvers<"completed">();
+    const f = await fixture({ yielded: true, noChildren: true, initialExecReceipt: original.promise,
+      execRunId: "branch", execReceipt: branch.promise });
+    const wake = (runId: string) => f.emit({
+      role: "user", provenance: { kind: "internal_system", sourceTool: "exec", runId },
+    });
+    const yieldRun = (runId: string) => f.emit({ role: "toolResult", __openclaw: { runId },
+      toolName: "sessions_yield", isError: false, details: { status: "yielded" } });
+    try {
+      await f.finish();
+      wake("original-run");
+      f.emit({ role: "toolResult", __openclaw: { runId: "branch" }, toolName: "exec",
+        isError: false, details: { status: "running" } });
+      yieldRun("branch");
+      // Another command from the initial run wakes before the branch lifecycle.
+      wake("original-run");
+      yieldRun("sibling");
+      f.end("sibling", yieldedEnd);
+      f.end("branch", yieldedEnd);
+      await drain();
+      wake("branch");
+      const run = { runId: "resumed" };
+      const plan = Array.from({ length: 5 }, (_, index) => ({
+        step: `Step ${index + 1}`, status: index < 2 ? "completed" : "pending",
+      }));
+      const save = (revision: number, route = target, toolCallId = "progress") => {
+        for (const listener of f.agentListeners) listener({ ...route, ...run, stream: "tool",
+          data: { phase: "result", name: "progress_card", toolCallId, isError: false, result: { details: { revision } } } });
+      };
+      save(174, { ...target, sessionId: "foreign" });
+      save(174, { ...target, agentId: "other" });
+      save(174, target, "different-call");
+      save(0);
+      if (order === "before") save(174);
+      f.emit({ role: "assistant", __openclaw: run, content: [
+        { type: "toolCall", id: "progress", name: "progress_card", arguments: { plan, markdown: "Reviewing builds" } },
+        { type: "toolCall", id: "build", name: "exec", arguments: {} },
+      ] });
+      await drain();
+      if (order === "after") {
+        expect(f.message()).not.toContain("Reviewing builds");
+        save(174);
+        await drain();
+      }
+      expect(f.message()).toContain("Reviewing builds");
+      const writes = f.request.mock.calls.length;
+      f.emit({ role: "toolResult", __openclaw: run, toolName: "progress_card", toolCallId: "progress",
+        isError: false, details: { revision: 174 } });
+      await drain();
+      expect(f.message()).toContain("Reviewing builds");
+      expect(f.request.mock.calls).toHaveLength(writes);
+      expect(f.message().match(/- \[x\]/g)).toHaveLength(2);
+      expect(f.request.mock.calls.at(-1)?.[0]).toBe("/posts/original-card/patch");
+    } finally { f.bridge.stop(); }
+  });
+
   it("matches a buffered second wake after replay discovers its pending receipt", async () => {
     const initial = Promise.withResolvers<"completed">();
     const second = Promise.withResolvers<"completed">();
