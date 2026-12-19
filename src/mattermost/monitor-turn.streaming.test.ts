@@ -98,10 +98,15 @@ function fixture(
       if (path.split("?")[0]?.endsWith("/thread")) {
         const query = new URL(path, "https://mattermost.example.invalid").searchParams;
         const before = query.has("fromCreateAt") ? Number(query.get("fromCreateAt")) : Infinity;
+        const fromPost = query.get("fromPost");
+        const up = query.get("direction") === "up";
         const limit = Number(query.get("perPage"));
         const replies = [...posts.values()]
-          .filter((post) => post.root_id === id && (post.create_at ?? 0) < before)
-          .sort((left, right) => (right.create_at ?? 0) - (left.create_at ?? 0));
+          .filter((post) => post.root_id === id && ((post.create_at ?? 0) < before ||
+            (post.create_at === before && fromPost && post.id < fromPost)))
+          .sort((left, right) => (left.create_at ?? 0) - (right.create_at ?? 0) ||
+            left.id.localeCompare(right.id));
+        if (up) replies.reverse();
         const thread = [posts.get(id), ...replies.slice(0, limit)]
           .filter((post): post is MattermostPost => post !== undefined);
         return {
@@ -1890,7 +1895,13 @@ describe("Mattermost monitor streaming boundaries", () => {
     "routes a %s without losing the recovered task card",
     async (admission) => {
       const f = fixture("off");
-      const inbound = seedRestartCancelledCard(f);
+      // The incident had 149 posts, with the request and card at 146 and 147.
+      const inbound = seedRestartCancelledCard(f, 144);
+      const newerCount = admission === "same-run steer" ? 2 : 200;
+      for (let index = 0; index < newerCount; index++) {
+        const id = `later-${String(index).padStart(3, "0")}`;
+        f.posts.set(id, { ...inbound, id, create_at: inbound.create_at! - 1000, message: "Later reply" });
+      }
       const requester = { postId: "original-input", senderId: "user-1" };
       Object.assign(f.posts.get("original-card")!.props!.openclaw_mattermost!, { requester });
       const target = { agentId: "main", sessionId: "test-session",
@@ -1949,6 +1960,15 @@ describe("Mattermost monitor streaming boundaries", () => {
           expect.objectContaining({ status: "in_progress", steps: plan(2) }),
         ]));
 
+        const queries = f.calls.filter(({ path }) => path.startsWith("/posts/thread-1/thread?"));
+        expect(queries[0]?.path).toBe(
+          `/posts/thread-1/thread?perPage=101&direction=up&fromCreateAt=${Number.MAX_SAFE_INTEGER}`,
+        );
+        const timestamp = inbound.create_at! - 1000;
+        expect(queries.slice(1).map(({ path }) => path)).toEqual(
+          (newerCount === 200 ? ["later-100", "later-000"] : []).map((id) =>
+            `/posts/thread-1/thread?perPage=101&direction=up&fromCreateAt=${timestamp}&fromPost=${id}`),
+        );
         await f.run(async ({ replyOptions }) => {
           const metadata = {
             senderId: inbound.user_id, transport: { channel: "mattermost", messageId: inbound.id },

@@ -79,6 +79,42 @@ describe("Mattermost durable post identity", () => {
     },
   );
 
+  it.each(["unique", "duplicate", "stalled", "exhausted"])("checks the full requester window: %s", async (scenario) => {
+    const requester = { postId: "input", senderId: "sender" };
+    const source = post({ id: requester.postId, user_id: requester.senderId, create_at: 10 });
+    const message = "#### Task progress · In progress\n\nSaved plan\n\n##### Plan\n- [ ] Verify";
+    const card = post({ id: "card", create_at: 300, message, props: {
+      ...buildMattermostPostIdentityProps("task_progress", SCOPE, requester),
+      openclaw_task_progress: { version: 1, source_message: message, explanation: "Saved plan",
+        status: "in_progress", steps: [{ step: "Verify", status: "pending" }], work_sessions: [] },
+    } });
+    const other = post({ ...card, id: "other-task", props: {
+      ...card.props,
+      ...buildMattermostPostIdentityProps("task_progress", SCOPE, { ...requester, postId: "other-input" }),
+    } });
+    let pages = 0;
+    const request = vi.fn(async (path: string) => {
+      if (path === "/posts/input") return source;
+      pages++;
+      // A full page can end in the original request's millisecond. Only a
+      // strictly older timestamp rules out another binding on the next page.
+      const offset = scenario === "exhausted" ? pages * 100 : 100;
+      const replies = Array.from({ length: 100 }, (_, index) =>
+        post({ id: `r${2000 - offset - index}`, create_at: 10 }));
+      if (pages === 1 || scenario === "stalled") replies.splice(0, 2, other, card);
+      const more = pages === 1 || scenario === "stalled" || scenario === "exhausted";
+      const duplicate = { ...card, id: "duplicate", create_at: 10 };
+      const rows = more ? replies : scenario === "duplicate" ? [source, duplicate] : [source];
+      return { order: rows.map((row) => row.id), has_next: more,
+        posts: Object.fromEntries(rows.map((row) => [row.id, row])) };
+    });
+    const result = await findMattermostAutomaticRestartTask({ ...SCOPE, requester,
+      to: `channel:${SCOPE.channelId}`, botUserId: "bot-user",
+      client: { request } as unknown as MattermostClient, log: vi.fn() });
+    expect(result?.postId).toBe(scenario === "unique" ? card.id : undefined);
+    expect(pages).toBe(scenario === "exhausted" ? 10 : 2);
+  });
+
   it("prefers tagged in-progress task and result posts for the exact session", () => {
     const taskProps = buildMattermostPostIdentityProps("task_progress", SCOPE);
     const resultProps = buildMattermostPostIdentityProps("turn_result", SCOPE);

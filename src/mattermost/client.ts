@@ -592,7 +592,7 @@ export async function fetchMattermostPost(
 export async function fetchMattermostPostThread(
   client: MattermostClient,
   rootPostId: string,
-  options: { limit?: number; beforeCreateAt?: number } = {},
+  options: { limit?: number; beforeCreateAt?: number; beforePostId?: string } = {},
 ): Promise<{ messages: MattermostPost[]; hasMore: boolean }> {
   if (options.limit !== undefined && (!Number.isSafeInteger(options.limit) || options.limit <= 0)) {
     throw new Error("Mattermost thread limit must be a positive integer.");
@@ -605,6 +605,9 @@ export async function fetchMattermostPostThread(
     }
     query.set("direction", "up");
     query.set("fromCreateAt", String(options.beforeCreateAt));
+    if (options.beforePostId) {
+      query.set("fromPost", options.beforePostId);
+    }
   }
   const response = await client.request<unknown>(
     `/posts/${encodeURIComponent(rootPostId)}/thread?${query.toString()}`,

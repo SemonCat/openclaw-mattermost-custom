@@ -13,6 +13,8 @@ import { restoreMattermostTaskMessage } from "./task-progress-projection.js";
 const MATTERMOST_IDENTITY_PROP = "openclaw_mattermost";
 const MATTERMOST_IDENTITY_VERSION = 1;
 const RECOVERY_LOOKUP_LIMIT = 200;
+const RECOVERY_THREAD_PAGE_SIZE = 100;
+const MAX_RECOVERY_THREAD_PAGES = 10;
 const MANUAL_RESTART_LOOKUP_LIMIT = 30;
 
 export type MattermostDurablePostKind = "task_progress" | "subagent_progress" | "turn_result";
@@ -188,6 +190,41 @@ export function findMattermostRecoveryPostIdentity(params: {
   return { taskPost: legacyTask, resultPost, source: "legacy" };
 }
 
+// Unanchored thread reads start at the oldest reply. Mattermost repeats the root
+// on every page and uses (create_at, id) as its exclusive descending cursor.
+async function fetchRestartThreadReplies(
+  client: MattermostClient,
+  threadId: string,
+  requestCreatedAt: number,
+): Promise<MattermostPost[]> {
+  const posts: MattermostPost[] = [];
+  // The Gateway clock can lag Mattermost. Include even the newest server posts.
+  let beforeCreateAt = Number.MAX_SAFE_INTEGER;
+  let beforePostId: string | undefined;
+  for (let page = 0; page < MAX_RECOVERY_THREAD_PAGES; page++) {
+    const { messages, hasMore } = await fetchMattermostPostThread(client, threadId, {
+      limit: RECOVERY_THREAD_PAGE_SIZE,
+      beforeCreateAt,
+      beforePostId,
+    });
+    const replies = messages.filter((post) => post.id !== threadId);
+    posts.push(...replies);
+    if (!hasMore) return posts;
+    const oldest = replies.at(-1);
+    if (!oldest?.id || !oldest.create_at || oldest.create_at > beforeCreateAt ||
+        (oldest.create_at === beforeCreateAt && (!beforePostId || oldest.id >= beforePostId))) {
+      throw new Error("Mattermost recovery thread cursor did not advance.");
+    }
+    // A second bound card can be on the next page, even in the same millisecond.
+    if (oldest.create_at < requestCreatedAt) {
+      return posts;
+    }
+    beforeCreateAt = oldest.create_at;
+    beforePostId = oldest.id;
+  }
+  throw new Error("Mattermost recovery thread exceeded the lookup window.");
+}
+
 export async function hydrateMattermostRecoveryPostIdentity(params: {
   client: MattermostClient;
   botUserId: string;
@@ -242,9 +279,9 @@ export async function findMattermostAutomaticRestartTask(params: Omit<Mattermost
           direct.name !== [botUserId, requester.senderId].sort().join("__")) return undefined;
     }
     const scope = { accountId, agentId, channelId, threadId };
-    const { messages } = threadId
-      ? await fetchMattermostPostThread(client, threadId, { limit: RECOVERY_LOOKUP_LIMIT })
-      : await fetchMattermostChannelPosts(client, channelId, { limit: RECOVERY_LOOKUP_LIMIT });
+    const messages = threadId
+      ? await fetchRestartThreadReplies(client, threadId, source.create_at)
+      : (await fetchMattermostChannelPosts(client, channelId, { limit: RECOVERY_LOOKUP_LIMIT })).messages;
     let matchingPostId: string | undefined;
     let matched: ReturnType<typeof readMattermostRestartTask>;
     for (const post of messages) {

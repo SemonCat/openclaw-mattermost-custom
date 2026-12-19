@@ -981,7 +981,11 @@ When the Gateway restarts an interrupted Mattermost run, a host-provided
 message. The plugin verifies the original request and its sender against
 Mattermost and selects the single bot-owned In progress or restart-cancelled
 card bound to that request, account, agent, and channel or direct conversation.
-Threaded turns must also match the original thread. A verified restart reopens
+Threaded turns must also match the original thread. Automatic recovery scans
+backward from the newest reply using the creation timestamp and post ID. It checks
+for duplicate cards through the original request's entire millisecond. If the
+cursor stalls or ten pages of 100 replies cannot establish a unique match,
+automatic recovery leaves the card untouched. A verified restart reopens
 the cancelled card with its saved checklist. The recovered run's native plan
 events, committed progress tool saves, and settled lifecycle write to that same
 post. When a reply is recorded before steering is confirmed, the plugin holds
