@@ -972,6 +972,7 @@ async function handleSlashCommandAsync(params: {
       cfg,
       accountId: account.accountId,
       buttons: view.buttons,
+      singlePost: true,
       replyToId: thread.effectiveReplyToId,
     });
     await recordDeliveredCommandExchange({

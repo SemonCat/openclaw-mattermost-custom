@@ -34,6 +34,39 @@ function createTestRuntime(): PluginRuntime {
   } as unknown as PluginRuntime;
 }
 
+it("splits text in the same thread with controls only on the first post and keeps pickers intact", async () => {
+  setMattermostRuntime(createTestRuntime());
+  const posts: Array<{ message: string; root_id: string; props?: unknown }> = [];
+  await withServer((request, response) => {
+    let body = "";
+    request.setEncoding("utf8");
+    request.on("data", chunk => { body += chunk; });
+    request.on("end", () => {
+      posts.push(JSON.parse(body));
+      response.writeHead(201, { "content-type": "application/json" });
+      response.end(JSON.stringify({ id: `post-${posts.length}` }));
+    });
+  }, async baseUrl => {
+    const opts = {
+      cfg: { channels: { mattermost: {
+        baseUrl, botToken: "fixture", textChunkLimit: 7, network: { dangerouslyAllowPrivateNetwork: true },
+      } } },
+      replyToId: "root-post",
+      props: { attachments: [{ actions: [{ name: "Pick" }] }] },
+    };
+    const to = "channel:aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const sent = await sendMessageMattermost(to, "Pick a model", opts);
+    expect(posts.map(post => post.message)).toEqual(["Pick a", "model"]);
+    expect(posts.map(post => post.root_id)).toEqual(["root-post", "root-post"]);
+    expect(posts.map(post => post.props)).toEqual([opts.props, undefined]);
+    expect(sent.receipt.platformMessageIds).toEqual(["post-1", "post-2"]);
+    expect(sent.receipt.parts.map(part => part.kind)).toEqual(["card", "text"]);
+    await sendMessageMattermost(to, "Pick a model", { ...opts, singlePost: true });
+    expect(posts).toHaveLength(3);
+    expect(posts[2]).toMatchObject({ message: "Pick a model", root_id: "root-post", props: opts.props });
+  });
+});
+
 describe("Mattermost media limits at the upload boundary", () => {
   it("rejects oversized source bytes without uploading or falling back to a text post", async () => {
     const directory = await realpath(await mkdtemp(path.join(os.tmpdir(), "mattermost-cap-")));

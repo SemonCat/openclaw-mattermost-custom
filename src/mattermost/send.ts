@@ -92,6 +92,7 @@ type MattermostSendOpts = Pick<
   workspaceDir?: string;
   /** Fail the send if media cannot be loaded/uploaded instead of posting text-only. */
   requireMediaUpload?: boolean;
+  singlePost?: boolean;
   replyToId?: string;
   props?: Record<string, unknown>;
   workDetails?: boolean;
@@ -477,6 +478,7 @@ type MattermostSendContext = {
   questionFinalizationClient?: MattermostClient;
   channelId: string;
   mediaMaxBytes?: number;
+  textChunkLimit?: number;
 };
 
 async function resolveMattermostSendContext(
@@ -558,6 +560,7 @@ async function resolveMattermostSendContext(
   return {
     cfg,
     accountId: account.accountId,
+    textChunkLimit: account.textChunkLimit,
     client,
     // Question retirement outlives this send. Keep account/network policy and
     // normal ambient authority checks, without retaining its operation fence.
@@ -583,7 +586,7 @@ export async function sendMessageMattermost(
   const mediaUrls = (opts.mediaUrls?.length ? opts.mediaUrls : [opts.mediaUrl ?? ""])
     .map((url) => url.trim()).filter(Boolean);
   opts.signal?.throwIfAborted();
-  const { cfg, accountId, client, questionFinalizationClient, channelId, mediaMaxBytes } =
+  const { cfg, accountId, client, questionFinalizationClient, channelId, mediaMaxBytes, textChunkLimit } =
     await resolveMattermostSendContext(to, opts);
   client.assertRequestCurrent?.();
   let props = opts.props;
@@ -717,12 +720,12 @@ export async function sendMessageMattermost(
     throw new Error("Mattermost message is empty");
   }
 
-  const chunks = firstFileIds.length && message
+  const chunks = message && !opts.singlePost
     ? chunkMarkdownTextWithMode(
         message,
         resolveMattermostTextLimit({
           baseUrl: client.baseUrl,
-          textChunkLimit: resolveMattermostAccount({ cfg, accountId }).textChunkLimit,
+          textChunkLimit,
         }),
         resolveChunkMode(cfg, "mattermost", accountId),
       )
@@ -738,9 +741,10 @@ export async function sendMessageMattermost(
   // rather than sign a false total. A single intent can describe all its parts.
   const canMark = parts.length === 1 ||
     ((opts.deliveryPartIndex ?? 0) === 0 && (opts.deliveryPartCount ?? 1) === 1);
+  const kind = resolveMattermostReceiptKind({ fileIds: firstFileIds, buttons, props });
   const delivery = () => createAcceptedChannelDeliveryResult({
     results: results.map((result) => ({ receipt: result.receipt })),
-    kind: "media",
+    kind,
     ...(opts.replyToId ? { replyToId: opts.replyToId } : {}),
     content: results.map((result) => result.content).filter(Boolean).join("\n"),
   });
@@ -843,7 +847,7 @@ export async function sendMessageMattermost(
     throw createChannelPartialDeliveryError(error, createAcceptedChannelDeliveryResult({
       results: results.map((result) => ({ receipt: result.receipt })),
       deliveryResults: partial ? [partial] : [],
-      kind: grouped ? "media" : resolveMattermostReceiptKind({ fileIds: firstFileIds, buttons: opts.buttons, props }),
+      kind,
       ...(opts.replyToId ? { replyToId: opts.replyToId } : {}),
       content: [...results.map((result) => result.content), partial?.content].filter(Boolean).join("\n"),
     }));

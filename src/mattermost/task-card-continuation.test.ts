@@ -159,6 +159,42 @@ describe("native session-card projection after automatic input", () => {
     },
   );
 
+  it.each([
+    { sourceTool: "sessions_send", order: "before" },
+    { sourceTool: "sessions_send", order: "after" },
+    { sourceTool: "subagent_settle", order: "before" },
+  ])("matches $sourceTool via a live save $order the direct call", async ({ sourceTool, order }) => {
+    const f = await fixture({ yielded: true });
+    const runId = "notifier-run";
+    const save = (source: string) => {
+      for (const listener of f.agentListeners) listener({ ...target, runId: source, stream: "tool",
+        data: { phase: "result", name: "progress_card", toolCallId: "save", isError: false,
+          result: { details: { revision: 12 } } } });
+    };
+    try {
+      await f.finish();
+      f.emit(sourceTool === "sessions_send" ? notifierInput : {
+        role: "user", provenance: { kind: "inter_session", sourceChannel: "internal",
+          sourceTool, sourceSessionKey: "child-1" },
+      });
+      if (order === "before") save(runId);
+      f.emit({ role: "assistant", __openclaw: { runId }, content: [
+        { type: "toolCall", id: "save", name: "progress_card", arguments: nativeSave(runId).details.input },
+      ] });
+      if (order === "after") {
+        save("foreign");
+        await drain();
+        expect(f.message()).not.toContain("Product checks");
+        save(runId);
+      }
+      f.emit({ role: "assistant", __openclaw: { runId }, stopReason: "stop", content: [] }, runId);
+      f.end(runId);
+      await drain();
+      expect(f.message()).toContain("Task progress · Completed");
+      expect(f.message()).toContain("Product checks");
+    } finally { f.bridge.stop(); }
+  });
+
   it.each([false, true])("preserves early native lifecycle across automatic input, before initial finish=%s", async before => {
     const f = await fixture({ yielded: true });
     try {
@@ -427,9 +463,24 @@ describe("native session-card projection after automatic input", () => {
     try {
       await f.finish();
       wake("original-run");
-      f.emit({ role: "toolResult", __openclaw: { runId: "branch" }, toolName: "exec",
-        isError: false, details: { status: "running" } });
-      yieldRun("branch");
+      const tool = (runId: string, data: Record<string, unknown>) => {
+        for (const listener of f.agentListeners) listener({ ...target, runId, stream: "tool", data });
+      };
+      for (const runId of ["foreign", "branch"]) {
+        tool(runId, { phase: "start", name: "exec", toolCallId: "build",
+          args: { title: `${runId} verification` } });
+        tool(runId, { phase: "result", name: "exec", toolCallId: "build", isError: false,
+          result: { details: { status: "running", sessionId: runId } } });
+      }
+      tool("branch", { phase: "result", name: "sessions_yield", toolCallId: "pause", isError: false,
+        result: { details: { status: "yielded" } } });
+      f.emit({ role: "assistant", __openclaw: { runId: "branch" }, content: [
+        { type: "toolCall", id: "build", name: "exec" },
+        { type: "toolCall", id: "pause", name: "sessions_yield" },
+      ] });
+      await drain();
+      expect(f.message()).toContain("branch verification");
+      expect(f.message()).not.toContain("foreign verification");
       // Another command from the initial run wakes before the branch lifecycle.
       wake("original-run");
       yieldRun("sibling");

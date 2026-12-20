@@ -414,6 +414,9 @@ describe("slash-http cfg threading", () => {
 
     await handler(createRequest(), createResponse().res);
 
+    expect(mockState.sendMessageMattermost).toHaveBeenCalledWith(
+      "channel:chan-1", expect.any(String), expect.objectContaining({ singlePost: true }),
+    );
     expect(mockState.resolveMattermostModelPickerCurrentModel).toHaveBeenCalledWith(
       expect.objectContaining({
         route: {

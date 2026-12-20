@@ -129,7 +129,9 @@ type Owner = {
   seq: number;
   input?: { sourceSessionKey?: string; seq: number; requireSave?: boolean; candidateRunId?: string;
     exec?: boolean; restart?: boolean; restartOriginRunId?: string;
-    earlySaves?: Map<string, string>;
+    earlySaves?: Set<string>;
+    earlyActivity?: Array<{ runId: string; activity: CardActivity }>;
+    earlyYields?: Set<string>;
     pendingSteers?: Map<string, number>; planSeq?: number; transcriptProjections?: string[] };
   exec?: ExecContinuation;
   execClosed?: boolean;
@@ -425,29 +427,65 @@ export function createMattermostTaskCardContinuation(params: {
     });
   };
   const consumeActivity = (owner: Owner, runId: string, activity: CardActivity) => {
-    if (owner.input && owner.runId === runId) queue(owner, () => owner.card.noteActivity(runId, activity));
+    if (!owner.input) return;
+    if (owner.runId === runId) {
+      queue(owner, () => owner.card.noteActivity(runId, activity));
+    } else if (!owner.runId) {
+      const early = owner.input.earlyActivity ??= [];
+      if (early.length < MAX_PENDING) early.push({ runId, activity });
+    }
   };
   const noteYield = (owner: Owner, runId: string) => {
     owner.yieldedRunId = runId;
     // Capture sibling origins before another wake can replace this input.
     if (owner.input?.exec || owner.input?.restart) observeExec(owner, runId);
   };
+  const admitRun = (owner: Owner, runId: string) => {
+    if (!owner.input || owner.runId || owner.usedRuns.has(runId)) return false;
+    if (owner.usedRuns.size >= MAX_PENDING) { retire(owner); return false; }
+    owner.runId = runId;
+    owner.usedRuns.add(runId);
+    if (owner.input.exec && owner.exec) owner.exec.admittedWake = true;
+    queue(owner, async (isCurrent) => {
+      if (!await owner.card.beginContinuation(runId, isCurrent) && isCurrent()) retire(owner);
+    });
+    const receipt = owner.lifecycle.get(runId);
+    // Only the admitted run can claim live observations for this input.
+    for (const early of owner.input.earlyActivity ?? []) {
+      if (early.runId === runId) consumeActivity(owner, runId, early.activity);
+    }
+    delete owner.input.earlyActivity;
+    if (owner.input.earlyYields?.has(runId)) noteYield(owner, runId);
+    delete owner.input.earlyYields;
+    if (receipt && owner.input.exec && !failedLifecycle(receipt)) observeExec(owner, runId);
+    if (receipt && failedLifecycle(receipt)) {
+      finishFailure(owner, receipt);
+      return false;
+    }
+    return true;
+  };
   const consumeReceipt = (owner: Owner, receipt: LiveReceipt) => {
     const { runId, toolCallId, name } = receipt;
     if (!owner.input || owner.runId && owner.runId !== runId) return;
-    if (name === "progress_card" && !owner.calls.has(toolCallId) && owner.input.exec) {
+    if (owner.input.candidateRunId && owner.input.candidateRunId !== runId) return;
+    if (name === "progress_card" && !owner.calls.has(toolCallId)) {
       // Live completion can precede the committed assistant broadcast. Only a
       // matching direct call in this wake can consume the saved revision.
-      const early = owner.input.earlySaves ??= new Map();
-      if (early.size < MAX_PENDING) early.set(toolCallId, runId);
+      const early = owner.input.earlySaves ??= new Set<string>();
+      if (early.size < MAX_PENDING) early.add(JSON.stringify([runId, toolCallId]));
       return;
     }
-    if (runId !== owner.runId) return;
+    if (name === "sessions_yield" && !owner.runId) {
+      const early = owner.input.earlyYields ??= new Set();
+      if (early.size < MAX_PENDING) early.add(runId);
+      return;
+    }
     if (name === "sessions_yield") {
       noteYield(owner, runId);
     } else {
       const pending = owner.calls.get(toolCallId);
       if (!pending?.direct) return;
+      if (!owner.runId && (owner.input.candidateRunId !== runId || !admitRun(owner, runId))) return;
       owner.calls.delete(toolCallId);
       queuePlan(owner, runId, pending.plan);
     }
@@ -545,8 +583,7 @@ export function createMattermostTaskCardContinuation(params: {
         const args = record(block.arguments);
         const pendingPlan = readPlan(direct ? args : args?.id === PROGRESS_TOOL_ID ? args.args : undefined);
         if (pendingPlan && owner.calls.size < MAX_PENDING) {
-          if (direct && owner.input.earlySaves?.get(block.id) === rowRunId) {
-            owner.input.earlySaves.delete(block.id);
+          if (direct && owner.input.earlySaves?.delete(JSON.stringify([rowRunId, block.id]))) {
             plan = pendingPlan;
           } else owner.calls.set(block.id, { plan: pendingPlan, direct });
         }
@@ -565,20 +602,7 @@ export function createMattermostTaskCardContinuation(params: {
     }
     if (!owner.runId) {
       if (owner.input.requireSave && !plan && !owner.input.exec) return;
-      if (owner.usedRuns.has(rowRunId)) return;
-      if (owner.usedRuns.size >= MAX_PENDING) { retire(owner); return; }
-      owner.runId = rowRunId;
-      owner.usedRuns.add(rowRunId);
-      if (owner.input.exec && owner.exec) owner.exec.admittedWake = true;
-      queue(owner, async (isCurrent) => {
-        if (!await owner.card.beginContinuation(rowRunId, isCurrent) && isCurrent()) retire(owner);
-      });
-      const receipt = owner.lifecycle.get(rowRunId);
-      if (receipt && owner.input.exec && !failedLifecycle(receipt)) observeExec(owner, rowRunId);
-      if (receipt && failedLifecycle(receipt)) {
-        finishFailure(owner, receipt);
-        return;
-      }
+      if (!admitRun(owner, rowRunId)) return;
     }
     if (rowRunId !== owner.runId) return;
     if (plan) {
@@ -822,7 +846,8 @@ export function createMattermostTaskCardContinuation(params: {
           event.agentId === owner.agentId && (!event.sessionId || event.sessionId === owner.sessionId)) {
         const buffering = !owner.ready || waitingForInitialSteer(owner) || restart?.pendingSteers?.size;
         const canBuffer = owner.bufferingContinuation || restart?.candidateRunId === event.runId;
-        if (event.runId !== owner.initialRunId && (buffering ? canBuffer : owner.runId === event.runId)) {
+        const canObserve = owner.input && (!owner.runId || owner.runId === event.runId);
+        if (event.runId !== owner.initialRunId && (buffering ? canBuffer : canObserve)) {
           const activity = owner.readActivity(event);
           if (activity) {
             if (buffering) bufferObservation(owner, { runId: event.runId, activity });

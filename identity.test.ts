@@ -56,7 +56,7 @@ describe("Mattermost custom plugin identity", () => {
     expect(packageJson.openclaw.setupEntry).toBe("./setup-entry.ts");
     expect(packageJson.openclaw.runtimeSetupEntry).toBe("./dist/setup-entry.js");
     expect(packageJson.openclaw.setupFeatures).toEqual({ configPromotion: true });
-    expect(packageJson.openclaw.install.minHostVersion).toBe(">=2026.12.15");
+    expect(packageJson.openclaw.install.minHostVersion).toBe(">=2026.12.16");
     expect(packageJson.openclaw.install.localPath).toBeUndefined();
     expect(packageJson.openclaw.install.defaultChoice).toBeUndefined();
     expect(packageJson.openclaw.install.allowInvalidConfigRecovery).toBeUndefined();
@@ -66,26 +66,26 @@ describe("Mattermost custom plugin identity", () => {
 
   it("aligns the artifact and host contracts with the validated published SDK", () => {
     expect(readJson("./package.json")).toMatchObject({
-      version: "2026.12.15",
+      version: "2026.12.16",
       engines: { node: ">=24.16.0 <25 || >=26.1.0" },
-      devDependencies: { openclaw: "2026.12.15" },
-      peerDependencies: { openclaw: ">=2026.12.15" },
+      devDependencies: { openclaw: "2026.12.16" },
+      peerDependencies: { openclaw: ">=2026.12.16" },
       openclaw: {
-        install: { minHostVersion: ">=2026.12.15" },
-        compat: { pluginApi: ">=2026.12.15" },
-        build: { openclawVersion: "2026.12.15", bundledDist: false },
+        install: { minHostVersion: ">=2026.12.16" },
+        compat: { pluginApi: ">=2026.12.16" },
+        build: { openclawVersion: "2026.12.16", bundledDist: false },
       },
     });
     expect(readJson("./package-lock.json")).toMatchObject({
-      version: "2026.12.15",
+      version: "2026.12.16",
       packages: {
         "": {
-          version: "2026.12.15",
+          version: "2026.12.16",
           engines: { node: ">=24.16.0 <25 || >=26.1.0" },
-          devDependencies: { openclaw: "2026.12.15" },
-          peerDependencies: { openclaw: ">=2026.12.15" },
+          devDependencies: { openclaw: "2026.12.16" },
+          peerDependencies: { openclaw: ">=2026.12.16" },
         },
-        "node_modules/openclaw": { version: "2026.12.15" },
+        "node_modules/openclaw": { version: "2026.12.16" },
       },
     });
   });

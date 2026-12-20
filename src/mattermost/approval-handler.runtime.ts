@@ -207,6 +207,7 @@ export const mattermostApprovalNativeRuntime = createChannelApprovalNativeRuntim
         accountId: resolved.accountId,
         replyToId: preparedTarget.threadId,
         buttons: pendingPayload.buttons,
+        singlePost: true,
       });
       return { channelId: result.channelId, postId: result.messageId };
     },
