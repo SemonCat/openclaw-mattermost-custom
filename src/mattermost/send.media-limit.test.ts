@@ -34,6 +34,28 @@ function createTestRuntime(): PluginRuntime {
   } as unknown as PluginRuntime;
 }
 
+it.each([
+  { enabled: false },
+  { accounts: { work: { enabled: false } } },
+])("rejects disabled send contexts before contacting Mattermost: %j", async config => {
+  setMattermostRuntime(createTestRuntime());
+  const requests: string[] = [];
+  await withServer((request, response) => {
+    requests.push(request.url ?? "");
+    request.resume();
+    response.writeHead(201, { "content-type": "application/json" });
+    response.end(JSON.stringify({ id: "unexpected" }));
+  }, async baseUrl => {
+    const cfg = { channels: { mattermost: {
+      baseUrl, botToken: "fixture", network: { dangerouslyAllowPrivateNetwork: true }, ...config,
+    } } };
+    await expect(sendMessageMattermost("channel:aaaaaaaaaaaaaaaaaaaaaaaaaa", "hello", {
+      cfg, accountId: "work",
+    })).rejects.toThrow('Mattermost account "work" is disabled');
+    expect(requests).toEqual([]);
+  });
+});
+
 it("splits text in the same thread with controls only on the first post and keeps pickers intact", async () => {
   setMattermostRuntime(createTestRuntime());
   const posts: Array<{ message: string; root_id: string; props?: unknown }> = [];

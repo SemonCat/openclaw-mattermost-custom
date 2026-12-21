@@ -497,6 +497,9 @@ async function resolveMattermostSendContext(
     cfg,
     accountId: opts.accountId,
   });
+  if (account.enabled === false) {
+    throw new Error(`Mattermost account "${account.accountId}" is disabled`);
+  }
   const token = normalizeOptionalString(opts.botToken) ?? normalizeOptionalString(account.botToken);
   if (!token) {
     throw new Error(

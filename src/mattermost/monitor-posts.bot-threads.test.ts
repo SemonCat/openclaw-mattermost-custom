@@ -1,6 +1,7 @@
 // Mattermost tests cover bot-owned thread mention policy without monorepo test helpers.
 import { buildChannelInboundEventContext } from "openclaw/plugin-sdk/channel-inbound";
 import { resolveStableChannelMessageIngress } from "openclaw/plugin-sdk/channel-ingress-runtime";
+import { isControlCommandMessage } from "openclaw/plugin-sdk/command-detection";
 import { resolveChannelGroupRequireMention } from "openclaw/plugin-sdk/channel-policy";
 import { createChannelHistoryWindow } from "openclaw/plugin-sdk/reply-history";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -56,8 +57,8 @@ describe("Mattermost bot-owned thread mention policy", () => {
         activity: { record: vi.fn() },
         inbound: { ingress: { resolveStable: resolveIngress }, buildContext },
         commands: {
-          shouldHandleTextCommands: () => false,
-          isControlCommandMessage: () => false,
+          shouldHandleTextCommands: () => config.chatmode === "onchar",
+          isControlCommandMessage,
         },
         groups: { resolveRequireMention: resolveChannelGroupRequireMention },
         mentions: {
@@ -129,6 +130,29 @@ describe("Mattermost bot-owned thread mention policy", () => {
         ),
     };
   }
+
+  it.each([
+    { message: "! hello team", body: "hello team", prefixes: undefined },
+    { message: "?? /reset", body: "/reset", prefixes: ["??"] },
+  ])("treats onchar chat as literal input for an authorized sender: $message", async ({ message, body, prefixes }) => {
+    const fixture = setup({ chatmode: "onchar", oncharPrefixes: prefixes, groupAllowFrom: ["sender"] });
+    await fixture.receive({ message });
+    expect(dispatch.mock.calls[0]?.[1].ctxPayload).toMatchObject({
+      RawBody: message, BodyForAgent: body, CommandAuthorized: false,
+      CommandInterpretationSuppressed: true, CommandTurn: { kind: "normal" },
+    });
+  });
+
+  it.each([
+    { message: "@bot /bash help", command: "/bash help", prefixes: ["!"] },
+    { message: "/reset", command: "/reset", prefixes: ["/"] },
+  ])("keeps explicit commands available in onchar mode: $message", async ({ message, command, prefixes }) => {
+    const fixture = setup({ chatmode: "onchar", oncharPrefixes: prefixes, groupAllowFrom: ["sender"] });
+    await fixture.receive({ message });
+    const context = dispatch.mock.calls[0]?.[1].ctxPayload;
+    expect(context).toMatchObject({ CommandAuthorized: true, CommandBody: command });
+    expect(context.CommandInterpretationSuppressed).not.toBe(true);
+  });
 
   it("passes the exact host ingress result and thread-bound context to dispatch", async () => {
     const fixture = setup({ requireMentionInBotThreads: false });

@@ -22,8 +22,9 @@ vi.mock("./accounts.js", () => {
   };
 });
 
-vi.mock("./client.js", () => {
+vi.mock("./client.js", async (original) => {
   return {
+    ...(await original<typeof import("./client.js")>()),
     createMattermostClient: createMattermostClientMock,
     fetchMattermostMe: fetchMattermostMeMock,
   };
@@ -203,6 +204,34 @@ describe("mattermost directory", () => {
       { kind: "user", id: "user:user-1", name: "alice", handle: "Alice Ng" },
       { kind: "user", id: "user:user-2", name: "bob", handle: "Bobby" },
     ]);
+  });
+
+  it.each(["al", ""])("combines accessible teams before limiting peers for query '%s'", async query => {
+    listMattermostAccountIdsMock.mockReturnValue(["default"]);
+    resolveMattermostAccountMock.mockReturnValue({
+      enabled: true, botToken: "token-default", baseUrl: "https://chat.example.com",
+    });
+    fetchMattermostMeMock.mockResolvedValue({ id: "me" });
+    const members = (...ids: string[]) => ids.map(id => ({ id, user_id: id }));
+    const request = vi.fn()
+      .mockResolvedValueOnce(["one", "hidden", "gone", "two"].map(id => ({ id })))
+      .mockResolvedValueOnce(members("me", "alice"))
+      .mockRejectedValueOnce(new Error("Mattermost API 403"))
+      .mockRejectedValueOnce(new Error("Mattermost API 404"))
+      .mockResolvedValueOnce(members("alice", "alex", "albert"))
+      .mockResolvedValueOnce(members("alice", "alex", "albert"));
+    createMattermostClientMock.mockReturnValue({ request });
+    const peers = await listMattermostDirectoryPeers({ cfg: {}, runtime: {} as never, query, limit: 2 });
+    expect(peers.map(peer => peer.id)).toEqual(["user:alice", "user:alex"]);
+    if (query) {
+      expect(request).toHaveBeenLastCalledWith("/users/search", {
+        method: "POST", body: JSON.stringify({ term: query, team_id: "two" }),
+      });
+    } else {
+      expect(request).toHaveBeenLastCalledWith("/users/ids", {
+        method: "POST", body: JSON.stringify(["alice", "alex", "albert"]),
+      });
+    }
   });
 
   it("paginates team members before resolving peer directory users in batches", async () => {

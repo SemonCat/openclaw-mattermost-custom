@@ -5,6 +5,7 @@ import { inspectMattermostAccount, listMattermostAccountIds } from "./accounts.j
 import {
   createMattermostClient,
   fetchMattermostMe,
+  parseMattermostApiStatus,
   type MattermostChannel,
   type MattermostClient,
   type MattermostUser,
@@ -114,68 +115,53 @@ export async function listMattermostDirectoryGroups(
   return params.limit && params.limit > 0 ? entries.slice(0, params.limit) : entries;
 }
 
-/**
- * List team members as peer directory entries.
- *
- * Uses only the first available client since all bots in a team see the same
- * user list (unlike channels where membership varies). Uses the first team
- * returned — multi-team setups will only see members from that team.
- *
- * Uses paginated member listing with per_page=200, the Mattermost API maximum.
- */
+/** List peers across the selected bot's teams within a single server identity scope. */
 export async function listMattermostDirectoryPeers(
   params: MattermostDirectoryParams,
 ): Promise<ChannelDirectoryEntry[]> {
-  const clients = buildClients(params);
-  if (!clients.length) {
-    return [];
-  }
-  // All bots see the same user list, so one client suffices (unlike channels
-  // where private channel membership varies per bot).
-  const client = clients[0];
+  const [client] = buildClients(params);
   if (!client) {
     return [];
   }
   try {
     const me = await fetchMattermostMe(client);
     const teams = await client.request<{ id: string }[]>("/users/me/teams");
-    if (!teams.length) {
-      return [];
-    }
-    // Uses first team — multi-team setups may need iteration in the future
-    const team = teams[0];
-    if (!team) {
-      return [];
-    }
-    const teamId = team.id;
-    const q = normalizeLowercaseStringOrEmpty(params.query);
-
-    let users: MattermostUser[];
-    if (q) {
-      users = await client.request<MattermostUser[]>("/users/search", {
-        method: "POST",
-        body: JSON.stringify({ term: q, team_id: teamId }),
-      });
-    } else {
-      const pageSize = 200;
-      const userIds: string[] = [];
-      for (let page = 0; ; page += 1) {
-        const pageMembers = await client.request<ReadonlyArray<{ user_id: string }>>(
-          `/teams/${teamId}/members?page=${page}&per_page=${pageSize}`,
-        );
-        for (const member of pageMembers) {
-          if (member.user_id !== me.id) {
-            userIds.push(member.user_id);
+    const query = normalizeLowercaseStringOrEmpty(params.query);
+    const pageSize = 200;
+    const ids = new Set<string>();
+    const users: MattermostUser[] = [];
+    for (const team of teams) {
+      try {
+        if (query) {
+          const matches = await client.request<MattermostUser[]>("/users/search", {
+            method: "POST",
+            body: JSON.stringify({ term: query, team_id: team.id }),
+          });
+          for (const user of matches) {
+            if (!ids.has(user.id)) {
+              ids.add(user.id);
+              users.push(user);
+            }
           }
+          continue;
         }
-        if (pageMembers.length < pageSize) {
-          break;
+        for (let page = 0; ; page += 1) {
+          const members = await client.request<ReadonlyArray<{ user_id: string }>>(
+            `/teams/${team.id}/members?page=${page}&per_page=${pageSize}`,
+          );
+          for (const member of members) {
+            if (member.user_id !== me.id) ids.add(member.user_id);
+          }
+          if (members.length < pageSize) break;
         }
+      } catch (error) {
+        // A team can disappear or lose access after the membership lookup.
+        const status = parseMattermostApiStatus(error);
+        if (status !== 403 && status !== 404) throw error;
       }
-      if (!userIds.length) {
-        return [];
-      }
-      users = [];
+    }
+    if (!query) {
+      const userIds = [...ids];
       for (let index = 0; index < userIds.length; index += pageSize) {
         const userIdBatch = userIds.slice(index, index + pageSize);
         users.push(

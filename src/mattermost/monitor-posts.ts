@@ -493,6 +493,7 @@ export function createMattermostPostHandler(monitor: MattermostMonitorContext) {
       ...(permalinkBinding ? { GatewayRunToolBindings: { [MATTERMOST_PERMALINK_BINDING]: permalinkBinding } } : {}),
       WasMentioned: kind !== "direct" ? mentionDecision.effectiveWasMentioned : undefined,
       CommandAuthorized: commandAuthorized,
+      CommandInterpretationSuppressed: oncharTriggered && !isControlCommand ? true : undefined,
       // Tag typed text-slash control commands (e.g. ` /new`, ` /reset` sent via the regular
       // post path rather than Mattermost's native slash UI) so the explicit-command turn
       // exception in source-reply-delivery-mode.ts surfaces their acknowledgements under
