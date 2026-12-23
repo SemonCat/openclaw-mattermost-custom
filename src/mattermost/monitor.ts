@@ -38,6 +38,7 @@ import {
   type MattermostIngressPost,
 } from "./monitor-ingress.js";
 import { createMattermostModelPickerInteractionHandler } from "./monitor-model-picker.js";
+import { createMattermostGroupHistory } from "./group-history.js";
 import { createMattermostPostHandler } from "./monitor-posts.js";
 import { createMattermostDeadLetterNotifier } from "./monitor-dead-letter.js";
 import { createMattermostReactionHandler } from "./monitor-reactions.js";
@@ -272,7 +273,8 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
       );
     });
   };
-  const handlePost = createMattermostPostHandler(monitor);
+  const groupHistory = createMattermostGroupHistory();
+  const handlePost = createMattermostPostHandler(monitor, groupHistory);
   const handleReactionEvent = createMattermostReactionHandler(monitor);
   const handlePostMutation = createMattermostPostMutationHandler(monitor);
   const resolveIngressThreadId = ({ postId, rootId, channelType }: MattermostIngressLaneFacts) => {
@@ -349,6 +351,9 @@ export async function monitorMattermostProvider(opts: MonitorMattermostOpts = {}
     onDeadLetter: createMattermostDeadLetterNotifier(monitor),
     dispatch: async (post, payload, turnAdoptionLifecycle) => {
       if (payload.event === "post_edited" || payload.event === "post_deleted") {
+        if (payload.event === "post_edited") {
+          groupHistory.edit(post);
+        }
         await handlePostMutation(post, payload, turnAdoptionLifecycle.abortSignal);
         return;
       }

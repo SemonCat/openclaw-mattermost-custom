@@ -63,6 +63,7 @@ import type { MattermostMonitorContext } from "./monitor-types.js";
 import { buildMattermostPostIdentityProps, findMattermostManualRestartTask } from "./post-identity.js";
 import { restoreMattermostTaskMessage } from "./task-progress-projection.js";
 import { deliverMattermostReplyPayload, joinMattermostVisibleContent } from "./reply-delivery.js";
+import type { GetReplyOptions } from "openclaw/plugin-sdk/reply-runtime";
 import type { HistoryEntry, ReplyPayload } from "./runtime-api.js";
 import { createChannelMessageReplyPipeline } from "./runtime-api.js";
 import { sendMessageMattermost } from "./send.js";
@@ -89,6 +90,8 @@ type MattermostInboundTurnParams = {
   capturedHistory: NonNullable<NonNullable<ChannelInboundTurnPlan["history"]>["capturedEntries"]>;
   pinnedMainDmOwner: string | null;
   turnAdoptionLifecycle?: MattermostIngressLifecycle;
+  pendingGroupHistory?: GetReplyOptions["pendingGroupHistory"];
+  queuedMessage?: NonNullable<GetReplyOptions["turnAdoptionLifecycle"]>["queuedMessage"];
   reactionLifecycleStore: MattermostReactionLifecycleStore;
   ackGate: Omit<MattermostTurnReactionGateFacts, "isDirect" | "isGroup">;
 };
@@ -634,6 +637,7 @@ export async function dispatchMattermostInboundTurn(
   const deferredTurnAdoptionLifecycle = ingressReplyOptions?.turnAdoptionLifecycle
     ? {
         ...ingressReplyOptions.turnAdoptionLifecycle,
+        queuedMessage: params.queuedMessage,
         onAdopted: async () => {
           ingressHandedOff = true;
           await ingressReplyOptions.turnAdoptionLifecycle.onAdopted();
@@ -1138,6 +1142,7 @@ export async function dispatchMattermostInboundTurn(
               dispatcherOptions,
               delivery,
               replyOptions: {
+                pendingGroupHistory: params.pendingGroupHistory,
                 skillFilter: replyOptions.skillFilter,
                 progressPreambleEnabled: draftToolProgressEnabled && publishCommentary,
                 commentaryProgressEnabled: progressDraft.commentaryProgressEnabled,

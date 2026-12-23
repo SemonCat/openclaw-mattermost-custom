@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { MattermostAccountConfig } from "../types.js";
 import { resolveMattermostAccount } from "./accounts.js";
 import type { MattermostPost } from "./client.js";
+import { createMattermostGroupHistory } from "./group-history.js";
 import { createMattermostPostHandler } from "./monitor-posts.js";
 import type { MattermostMonitorContext } from "./monitor-types.js";
 import type { OpenClawConfig } from "./runtime-api.js";
@@ -36,7 +37,7 @@ describe("Mattermost bot-owned thread mention policy", () => {
     resolveEnvelope.mockReset().mockResolvedValue({ envelopeOptions: {} });
   });
 
-  function setup(config: Partial<MattermostAccountConfig> = {}, botUsername = "bot") {
+  function setup(config: Partial<MattermostAccountConfig> = {}, botUsername = "bot", channelType = "O") {
     const cfg: OpenClawConfig = {
       channels: {
         mattermost: {
@@ -101,7 +102,7 @@ describe("Mattermost bot-owned thread mention policy", () => {
       groupPolicy: account.config.groupPolicy ?? "open",
       pairing: { readAllowFromStore: async () => [] },
       resources: {
-        resolveChannelInfo: async () => ({ id: "room", type: "O" }),
+        resolveChannelInfo: async () => ({ id: "room", type: channelType }),
         resolveUserInfo: async (id: string) => ({ id, username: id }),
         resolveMattermostMedia: async () => [],
       },
@@ -109,13 +110,15 @@ describe("Mattermost bot-owned thread mention policy", () => {
       logVerboseMessage: vi.fn(),
       logDebugMessage: vi.fn(),
     } as unknown as MattermostMonitorContext;
-    const handler = createMattermostPostHandler(monitor);
+    const history = createMattermostGroupHistory();
+    const handler = createMattermostPostHandler(monitor, history);
     return {
+      history,
       root,
       request,
       resolveIngress,
       buildContext,
-      receive: (post: Partial<MattermostPost> = {}) =>
+      receive: (post: Partial<MattermostPost> = {}, messageIds?: string[]) =>
         handler(
           {
             id: "follow-up",
@@ -127,9 +130,57 @@ describe("Mattermost bot-owned thread mention policy", () => {
             ...post,
           },
           { data: { sender_name: "sender" } },
+          undefined,
+          messageIds,
         ),
     };
   }
+
+  it("refreshes only the original queued DM and preserves its attachment identity", async () => {
+    const fixture = setup({ dmPolicy: "open", allowFrom: ["*"], chatmode: "onchar" }, "bot", "D");
+    const post = { id: "dm", user_id: "sender", channel_id: "room", root_id: "", message: "before" };
+    await fixture.receive(post);
+    const queued = dispatch.mock.calls[0]![1].queuedMessage;
+    expect(queued.original).toBe("before");
+    const signal = new AbortController().signal;
+    const edited = { ...post, message: "@bot corrected" };
+    fixture.request.mockResolvedValueOnce(edited);
+    expect(await queued.read(signal)).toBe("corrected");
+    expect(fixture.request).toHaveBeenLastCalledWith("/posts/dm", { signal });
+    for (const change of [
+      { id: "other" }, { user_id: "other" }, { channel_id: "other" }, { root_id: "other" },
+      { file_ids: ["new"] }, { delete_at: 42 }, { type: "system_join_channel" },
+    ]) {
+      fixture.request.mockResolvedValueOnce({ ...edited, ...change });
+      expect(await queued.read(signal)).toBeUndefined();
+    }
+    await fixture.receive(post, ["first", "dm"]);
+    expect(dispatch.mock.calls[1]![1].queuedMessage).toBeUndefined();
+    await fixture.receive({ ...post, id: "command", message: "/reset" });
+    expect(dispatch.mock.calls[2]![1].queuedMessage).toBeUndefined();
+  });
+
+  it("tracks edits to retained group history until the queued reply settles", async () => {
+    const fixture = setup({ historyLimit: 4, replyToMode: "off" });
+    const post = { id: "note", root_id: "", user_id: "sender", channel_id: "room", message: "before" };
+    await fixture.receive(post);
+    fixture.history.edit({ ...post, edit_at: 2, message: "corrected" });
+    await fixture.receive({ id: "request", root_id: "", message: "@bot summarize" });
+    const turn = dispatch.mock.calls[0]![1];
+    const rows = turn.ctxPayload.InboundHistory;
+    expect(rows[0].body).toBe("corrected");
+    const controller = new AbortController();
+    const read = turn.pendingGroupHistory.retainQueuedRows(() => rows, controller.signal);
+    turn.channelHistories.clear();
+    fixture.history.edit({ ...post, edit_at: 4, message: "newest" });
+    fixture.history.edit({ ...post, edit_at: 3 });
+    fixture.history.edit({ ...post, edit_at: 5, user_id: "other" });
+    fixture.history.edit({ ...post, edit_at: 5, root_id: "other" });
+    expect(read(rows[0])).toBe("newest");
+    controller.abort();
+    fixture.history.edit({ ...post, edit_at: 6 });
+    expect(read(rows[0])).toBe("newest");
+  });
 
   it.each([
     { message: "! hello team", body: "hello team", prefixes: undefined },
