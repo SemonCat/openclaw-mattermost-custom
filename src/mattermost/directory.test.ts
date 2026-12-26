@@ -43,6 +43,24 @@ describe("mattermost directory", () => {
     vi.clearAllMocks();
   });
 
+  it("matches complete bare and printed channel IDs but not fragments", async () => {
+    const id = "az8x95qhrtgj3fofbm1zc3p9jd";
+    listMattermostAccountIdsMock.mockReturnValue(["default"]);
+    resolveMattermostAccountMock.mockReturnValue({
+      enabled: true, botToken: "token", baseUrl: "https://chat.example.com",
+    });
+    createMattermostClientMock.mockReturnValue({
+      request: vi.fn().mockResolvedValue([{ id, type: "P", name: "general" }]),
+    });
+    fetchMattermostMeMock.mockResolvedValue({ id: "me" });
+    const find = (query: string) =>
+      listMattermostDirectoryGroups({ cfg: {}, runtime: {} as never, query });
+    for (const query of [id, `channel:${id}`, "gener"]) {
+      await expect(find(query)).resolves.toMatchObject([{ id: `channel:${id}`, kind: "group" }]);
+    }
+    await expect(find(id.slice(1, 5))).resolves.toEqual([]);
+  });
+
   it("skips an unavailable account while retaining a healthy directory client", async () => {
     const client = {
       token: "token-healthy",

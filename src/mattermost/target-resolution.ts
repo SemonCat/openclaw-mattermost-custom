@@ -128,18 +128,6 @@ export function parseMattermostTarget(raw: string): MattermostTarget {
   return { kind: "channel", id: trimmed };
 }
 
-function isExplicitMattermostTarget(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return false;
-  }
-  return (
-    /^(channel|user|mattermost):/i.test(trimmed) ||
-    trimmed.startsWith("@") ||
-    trimmed.startsWith("#")
-  );
-}
-
 export async function resolveMattermostOpaqueTarget(
   params: { input: string } & (
     | { client: MattermostClient }
@@ -151,10 +139,21 @@ export async function resolveMattermostOpaqueTarget(
       }
   ),
 ): Promise<MattermostOpaqueTargetResolution | null> {
-  const input = params.input.trim();
-  if (!input || isExplicitMattermostTarget(input) || !isMattermostId(input)) {
+  const raw = params.input.trim();
+  // Only the configured session resolver classifies explicit rooms. A send
+  // with an existing transport already has a wire destination.
+  const prefix = "cfg" in params && params.cfg ? /^(?:channel|group):/i.exec(raw)?.[0] : undefined;
+  const input = prefix ? raw.slice(prefix.length).trim() : raw;
+  if (!isMattermostId(input)) {
     return null;
   }
+
+  const resultFor = (kind: MattermostOpaqueTargetResolution["kind"]) => {
+    if (prefix && kind !== "group") {
+      return null;
+    }
+    return { kind, id: input, to: kind === "user" ? `user:${input}` : `channel:${input}` };
+  };
 
   let client: MattermostClient;
   let key: string;
@@ -167,6 +166,7 @@ export async function resolveMattermostOpaqueTarget(
         ? resolveMattermostAccount({ cfg: params.cfg, accountId: params.accountId })
         : null;
     if (account && !account.enabled) {
+      if (prefix) return null;
       throw new Error(`Mattermost account "${account.accountId}" is disabled`);
     }
     const token =
@@ -175,11 +175,10 @@ export async function resolveMattermostOpaqueTarget(
     if (!token || !baseUrl) {
       return null;
     }
-    key = cacheKey(baseUrl, token, input);
+    key = cacheKey(baseUrl, token, prefix ? `channel:${input}` : input);
     const cachedKind = getCachedMattermostOpaqueTargetKind(key);
     if (cachedKind) {
-      const to = cachedKind === "user" ? `user:${input}` : `channel:${input}`;
-      return { kind: cachedKind, id: input, to };
+      return resultFor(cachedKind);
     }
     client = createMattermostClient({
       baseUrl,
@@ -190,18 +189,18 @@ export async function resolveMattermostOpaqueTarget(
 
   const cachedKind = getCachedMattermostOpaqueTargetKind(key);
   if (cachedKind) {
-    const to = cachedKind === "user" ? `user:${input}` : `channel:${input}`;
-    return { kind: cachedKind, id: input, to };
+    return resultFor(cachedKind);
   }
 
-  try {
-    await fetchMattermostUser(client, input);
-    cacheMattermostOpaqueTarget(key, "user");
-    return { kind: "user", id: input, to: `user:${input}` };
-  } catch (err) {
-    if (parseMattermostApiStatus(err) !== 404) {
-      // Unknown lookup error: stay best-effort and do not cache the result.
-      return { kind: "channel", id: input, to: `channel:${input}` };
+  if (!prefix) {
+    try {
+      await fetchMattermostUser(client, input);
+      cacheMattermostOpaqueTarget(key, "user");
+      return resultFor("user");
+    } catch (err) {
+      if (parseMattermostApiStatus(err) !== 404) {
+        return resultFor("channel");
+      }
     }
   }
 
@@ -215,8 +214,8 @@ export async function resolveMattermostOpaqueTarget(
         ? "group"
         : "channel";
     cacheMattermostOpaqueTarget(key, channelKind);
-    return { kind: channelKind, id: input, to: `channel:${input}` };
+    return resultFor(channelKind);
   } catch {
-    return { kind: "channel", id: input, to: `channel:${input}` };
+    return resultFor("channel");
   }
 }

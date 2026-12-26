@@ -37,11 +37,11 @@ self-contained plugin artifact, then install that artifact into OpenClaw's
 managed plugin directory:
 
 ```bash
-mkdir -p .artifacts/releases/adapt-2026.12.18
+mkdir -p .artifacts/releases/adapt-2026.12.21
 npm run build
-npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.18
+npm pack --omit=dev --pack-destination .artifacts/releases/adapt-2026.12.21
 openclaw plugins install \
-  ./.artifacts/releases/adapt-2026.12.18/openclaw-mattermost-custom-2026.12.18.tgz --force
+  ./.artifacts/releases/adapt-2026.12.21/openclaw-mattermost-custom-2026.12.21.tgz --force
 ```
 
 Do not use `plugins install --link` or add this source checkout to
@@ -114,7 +114,7 @@ Compared with the official plugin, this build preserves:
 - Channel/sender tool policies through the published host's shared policy pipeline.
 - Ordered attachment delivery across posts of up to ten files, including ordinary inbound replies.
 
-This artifact targets the published OpenClaw `2026.12.18` SDK and requires an
+This artifact targets the published OpenClaw `2026.12.21` SDK and requires an
 OpenClaw host at least that version. Its Node contract follows that release:
 `>=24.16.0 <25 || >=26.1.0`. Development checks use Node `26.15.1`.
 
@@ -1261,8 +1261,8 @@ The package build bundles plugin-owned TypeScript only. OpenClaw Plugin SDK,
 the plugin's declared runtime dependencies. This keeps OpenClaw core code and
 state migrations out of the plugin artifact.
 
-This release targets the published OpenClaw `2026.12.18` SDK and requires host
-and plugin API `>=2026.12.18`. Earlier hosts are not covered by this build's
+This release targets the published OpenClaw `2026.12.21` SDK and requires host
+and plugin API `>=2026.12.21`. Earlier hosts are not covered by this build's
 compatibility checks. The build verifies every emitted SDK subpath and named
 binding against the exact dev dependency in this checkout's `node_modules`;
 linked host checkouts and Gateway host overrides are not used.
@@ -1283,6 +1283,13 @@ upstream, review the official change first, then apply the equivalent source
 changes in this repo's `src/`. Recheck the downstream command, callback,
 reaction, and trigger-cap behavior when upstream touches the corresponding
 files.
+
+### OpenClaw 2026.12.21 adaptation
+
+Scheduled replies to a private channel or group DM can recover its group
+session from an explicit `channel:<id>` or `group:<id>` target. Directory
+search accepts both the printed channel ID and the complete bare ID.
+See the [12.21 upstream review](docs/upstream-2026.12.21.md).
 
 ### OpenClaw 2026.12.18 adaptation
 
@@ -1754,7 +1761,7 @@ shared Mattermost contract tests and the downstream behavior tests.
 ### Test status against the published npm SDK
 
 This repo builds and tests against the published `openclaw` npm package
-(`2026.12.18`), not the OpenClaw monorepo checkout. One category of tests
+(`2026.12.21`), not the OpenClaw monorepo checkout. One category of tests
 behaves differently from the monorepo for that reason:
 
 - Ten suites import test-only Plugin SDK subpaths (`channel-test-helpers`,

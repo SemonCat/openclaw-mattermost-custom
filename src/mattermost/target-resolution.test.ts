@@ -66,6 +66,40 @@ describe("mattermost target resolution", () => {
     },
   );
 
+  it("resolves explicit private channels independently of a cached user with the same ID", async () => {
+    const id = "same1234abcd1234abcd1234ab";
+    const params = { cfg: {}, token: "explicit", baseUrl: "https://mm.example.com" };
+    createMattermostClient.mockReturnValue(fixtureClient(params.token));
+    fetchMattermostUser.mockResolvedValue({ id });
+    fetchMattermostChannel.mockResolvedValue({ id, type: "P" });
+    const resolve = (input: string) => resolveMattermostOpaqueTarget({ ...params, input });
+    await expect(resolve(id)).resolves.toMatchObject({ kind: "user" });
+    for (const prefix of ["channel:", " Group: "]) {
+      await expect(resolve(prefix + id)).resolves.toEqual({ id, kind: "group", to: `channel:${id}` });
+    }
+    expect(fetchMattermostChannel).toHaveBeenCalledTimes(1);
+    expect(fetchMattermostUser).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps public and unavailable explicit targets on the default route", async () => {
+    const id = "publ1234abcd1234abcd1234ab";
+    const input = `channel:${id}`;
+    const resolve = () => resolveMattermostOpaqueTarget({ input, cfg: {} });
+    resolveMattermostAccount.mockReturnValueOnce({ enabled: false });
+    await expect(resolve()).resolves.toBeNull();
+    resolveMattermostAccount.mockReturnValue({
+      enabled: true, botToken: "public", baseUrl: "https://mm.example.com",
+    });
+    createMattermostClient.mockReturnValue(fixtureClient("public"));
+    fetchMattermostChannel.mockRejectedValueOnce(new Error("timeout")).mockResolvedValue({ id, type: "O" });
+    await expect(resolve()).resolves.toBeNull();
+    await expect(resolve()).resolves.toBeNull();
+    await expect(resolve()).resolves.toBeNull();
+    expect(fetchMattermostChannel).toHaveBeenCalledTimes(2);
+    expect(fetchMattermostUser).not.toHaveBeenCalled();
+    await expect(resolveMattermostOpaqueTarget({ input, client: fixtureClient() })).resolves.toBeNull();
+  });
+
   it("does not cache non-404 lookup failures", async () => {
     createMattermostClient.mockReturnValue({ client: true });
     fetchMattermostUser.mockRejectedValue(new Error("other error"));
