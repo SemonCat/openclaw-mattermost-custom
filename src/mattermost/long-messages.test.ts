@@ -210,6 +210,7 @@ describe("Mattermost long-message delivery", () => {
     expect(hints.join("\n")).toContain("262144");
     expect(hints.join("\n")).toContain("single-select");
     expect(hints.join("\n")).toContain("ask_user");
+    expect(mattermostPlugin.agentPrompt?.questionInputMode).toBe("buttons");
     expect(hints.join("\n")).toContain("secret-entry");
     expect(hints.join("\n")).toContain("mattermost_form");
     expect(hints.join("\n")).toContain("multiSelect");

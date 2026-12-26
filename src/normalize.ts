@@ -25,6 +25,35 @@ type MattermostPresentationButton = {
   options?: Array<{ text: string; value: string; context: Record<string, unknown> }>;
 };
 
+export function questionOtherButton(questionId: string): MattermostPresentationButton {
+  return {
+    id: "ocquestionform",
+    text: "Other…",
+    context: { oc_question_form: 1, question_id: questionId, other_only: true },
+  };
+}
+
+export function questionMenu(
+  questionId: string,
+  choices: Array<{ label: string; index: number }>,
+): MattermostPresentationButton | undefined {
+  if (choices.length < 2 || choices.length > 25 ||
+    choices.some(({ label }) => !label.trim() || label.length > 100) ||
+    new Set(choices.map(({ index }) => index)).size !== choices.length) {
+    return undefined;
+  }
+  return {
+    id: "ocquestionselect",
+    type: "select",
+    text: "Choose one",
+    context: {},
+    options: choices.map(({ label, index }) => ({
+      text: label, value: `v${index}`,
+      context: { oc_question: true, question_id: questionId, option_index: index },
+    })),
+  };
+}
+
 export function parseMattermostQuestionContext(
   context: Record<string, unknown>,
 ): MattermostQuestionSelection | null {
@@ -53,6 +82,7 @@ export function resolveMattermostPresentation(params: {
   const questionOptionIndices = resolveAskUserQuestionOptionIndices({
     channelData: params.channelData,
   });
+  let offerOther = false;
   const buttons = presentation
     ? presentation.blocks
         .filter((block) => block.type === "buttons")
@@ -64,6 +94,9 @@ export function resolveMattermostPresentation(params: {
             const action = button.action;
             if (action?.type === "question") {
               if ("intent" in action) {
+                if (action.intent === "custom-input" && questionOptionIndices?.has(action.questionId)) {
+                  offerOther = true;
+                }
                 return [];
               }
               const optionIndex = resolveAskUserQuestionOptionIndex({
@@ -114,9 +147,21 @@ export function resolveMattermostPresentation(params: {
         )
         .filter((row) => row.length > 0)
     : [];
+  const questionId = questionOptionIndices?.keys().next().value;
+  if (questionId && buttons.length === 1) {
+    const row = buttons[0]!;
+    const choices = row.flatMap(({ text, context }) => {
+      const option = parseMattermostQuestionContext(context);
+      return option?.questionId === questionId ? [{ label: text, index: option.optionIndex }] : [];
+    });
+    // Keep short choices one tap away. Long labels crowd the mobile action row.
+    if (choices.length === row.length && choices.some(({ label }) => Array.from(label).length > 32)) {
+      const menu = questionMenu(questionId, choices);
+      if (menu) buttons[0] = [menu];
+    }
+  }
   for (const [blockIndex, block] of (presentation?.blocks ?? []).entries()) {
     if (block.type !== "select" || block.options.length > 25) continue;
-    const questionId = questionOptionIndices?.keys().next().value;
     const options = block.options.map(option => {
       // Typed command/plugin callbacks need their own routing contract; menus are values only.
       if (option.action) return null;
@@ -137,6 +182,13 @@ export function resolveMattermostPresentation(params: {
       id: `select${blockIndex}`, type: "select", text: (block.placeholder || "Choose one").slice(0, 100),
       context: {}, options: choices,
     }]);
+  }
+  if (offerOther && questionId) {
+    const row = buttons.findLast(items => items.some(item =>
+      item.context.question_id === questionId ||
+      item.options?.some(option => option.context.question_id === questionId),
+    ));
+    row?.push(questionOtherButton(questionId));
   }
   return { text, buttons };
 }

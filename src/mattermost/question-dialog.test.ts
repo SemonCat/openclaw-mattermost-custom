@@ -106,6 +106,31 @@ describe("Mattermost native question dialogs", () => {
     }));
   });
 
+  it.each([true, false])("resolves a single text entry once (Other=%s)", async other => {
+    const f = fixture("legacy", false, false);
+    const q = f.question.questions[0]!;
+    q.multiSelect = false;
+    q.isOther = other;
+    if (!other) q.options = [];
+    const button = buildMattermostQuestionFormButton(id);
+    f.post.props = buildButtonProps({
+      accountId: "acct", channelId: "room", callbackUrl: "https://gateway/callback",
+      buttons: [{ ...button, context: { ...button.context, other_only: other } }],
+    });
+    expect(await f.open("compatible")).toEqual({});
+    expect(f.getOpened().dialog.elements).toMatchObject([{ name: "q0", type: "textarea" }]);
+    const payload = { ...f.submission(), submission: { q0: "Next Tuesday" } };
+    await f.create().handleSubmission({ ...payload, cancelled: true });
+    expect(mocks.resolveAnswers).not.toHaveBeenCalled();
+    await f.create().handleSubmission(payload);
+    expect(mocks.resolveAnswers).toHaveBeenCalledWith(expect.objectContaining({
+      questionId: id, answers: { features: ["Next Tuesday"] },
+    }));
+    f.question.status = "answered";
+    await f.create().handleSubmission(payload);
+    expect(mocks.resolveAnswers).toHaveBeenCalledOnce();
+  });
+
   it("binds the layout to the signed dialog state", async () => {
     const f = fixture();
     await f.open("compatible");

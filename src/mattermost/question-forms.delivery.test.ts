@@ -63,6 +63,43 @@ beforeEach(() => {
 });
 
 describe("Mattermost question forms delivery seams", () => {
+  it.each(["12.0.0", "11.11.1"])("keeps the two LINE choices and gates Other on %s", async version => {
+    observeMattermostServerVersion(cfg.channels.mattermost.baseUrl, version);
+    const labels = ["現在開始配對 (Recommended)", "稍後再配對"];
+    const presentation = { blocks: [{ type: "buttons", buttons: [
+      ...labels.map(label => ({ label, action: { type: "question", questionId: id, optionValue: label } })),
+      { label: "Other…", action: { type: "question", questionId: id, intent: "custom-input" } },
+    ] }] };
+    const payload = { text: "LINE 配對", presentation, channelData: { askUser: { questionId: id, optionValues: labels } } };
+    const rendered = await mattermostPlugin.outbound!.renderPresentation!({ payload, presentation } as never);
+    await mattermostPlugin.outbound!.sendPayload!({
+      cfg, to: "channel:cccccccccccccccccccccccccc", text: payload.text, payload: rendered, replyToId: "root",
+    } as never);
+    const body = JSON.parse(mocks.request.mock.calls.find(([path]) => path === "/posts")![1].body);
+    expect(body.root_id).toBe("root");
+    const actions = body.props.attachments[0].actions;
+    expect(actions.map((a: { name: string }) => a.name)).toEqual(version === "12.0.0" ? [...labels, "Other…"] : labels);
+    expect(body.props.openclaw_question_form?.other_only).toBe(version === "12.0.0" ? true : undefined);
+    expect(mocks.rpc).not.toHaveBeenCalled();
+    expect(mocks.finalize).toHaveBeenCalledOnce();
+  });
+
+  it.each([0, 6, 26])("chooses a control for a single question with %i options", async count => {
+    const options = Array.from({ length: count }, (_, i) => ({ label: `Environment ${i}` }));
+    mocks.rpc.mockResolvedValue({ question: {
+      ...question, questions: [{ ...question.questions[0], options, multiSelect: false, isOther: false }],
+    } });
+    await sendMessageMattermost("channel:cccccccccccccccccccccccccc", "Which?", { cfg, questionId: id });
+    const body = JSON.parse(mocks.request.mock.calls.find(([path]) => path === "/posts")![1].body);
+    const action = body.props.attachments[0].actions[0];
+    if (count === 6) {
+      expect(action.type).toBe("select");
+      expect(action.integration.context.select_choices[5]).toMatchObject({ question_id: id, option_index: 5 });
+    } else {
+      expect(action.name).toBe(count ? "Fill form" : "Enter answer");
+    }
+  });
+
   it("posts one signed Fill form control for a canonical question and retires it", async () => {
     await sendMessageMattermost("channel:cccccccccccccccccccccccccc", "Which?", { cfg, questionId: id, replyToId: "root" });
     const body = JSON.parse(mocks.request.mock.calls.find(([path]) => path === "/posts")![1].body);

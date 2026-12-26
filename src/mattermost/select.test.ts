@@ -125,6 +125,23 @@ describe("Mattermost single-select public delivery and admission", () => {
       const fixture = await sentMenu("blocks", { fail }); await expect(fixture.send()).rejects.toThrow(); expect(fixture.creates).toHaveLength(1);
     }
   });
+  it.each(["legacy", "blocks"] as const)("admits %s question menus after REST removes integrations", async format => {
+    const fixture = await sentMenu(format, { question: true });
+    await fixture.send();
+    const context = { ...fixture.context(), selected_option: "production" };
+    const props = fixture.post.props!;
+    if (format === "blocks") delete props.mm_blocks_actions;
+    else delete (props.attachments as any[])[0].actions[0].integration;
+    const { handler, admitted } = admission(fixture);
+    expect((await callback(handler, context)).status).toBe(200);
+    expect(admitted[0].context).toMatchObject({ question_id: QUESTION, option_index: 0 });
+    expect(JSON.stringify(props)).not.toContain(context._token);
+    const menus = props.openclaw_question_menus as Array<{ signature: string }>;
+    menus[0]!.signature = "invalid";
+    expect((await callback(handler, context)).status).toBe(403);
+    expect((await callback(handler, { ...context, _token: "invalid" })).status).toBe(403);
+  });
+
   it("maps a question menu choice to canonical Gateway option order", async () => {
     const fixture = await sentMenu("blocks", { question: true }); await fixture.send(); const { handler, admitted } = admission(fixture);
     await callback(handler, { ...fixture.context(), selected_option: "production" });

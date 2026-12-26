@@ -74,7 +74,7 @@ describe("resolveMattermostPresentation question actions", () => {
     ]);
   });
 
-  it("leaves custom input and unsupported typed actions as prose", () => {
+  it("binds Other to its Gateway question and ignores unrelated typed actions", () => {
     const payload = questionPayload();
     payload.presentation.blocks[1]!.buttons!.push({
       label: "Other…",
@@ -84,7 +84,12 @@ describe("resolveMattermostPresentation question actions", () => {
     expect(resolveMattermostPresentation(payload).buttons[0]?.map((button) => button.text)).toEqual([
       "staging",
       "production",
+      "Other…",
     ]);
+    expect(resolveMattermostPresentation(payload).buttons[0]?.[2]).toMatchObject({
+      id: "ocquestionform", context: { question_id: QUESTION_ID, oc_question_form: 1, other_only: true },
+    });
+    expect(resolveMattermostPresentation({ ...payload, channelData: undefined }).buttons).toEqual([]);
     expect(
       resolveMattermostPresentation({
         text: "Deploy?",
@@ -99,6 +104,34 @@ describe("resolveMattermostPresentation question actions", () => {
         channelData: payload.channelData,
       }).buttons,
     ).toEqual([]);
+  });
+
+  it("offers Other once across multiple rows of the same question", () => {
+    const payload = questionPayload();
+    const [first, second] = payload.presentation.blocks[1]!.buttons!;
+    const other = {
+      label: "Other…", action: { type: "question", questionId: QUESTION_ID, intent: "custom-input" },
+    };
+    const { buttons } = resolveMattermostPresentation({
+      ...payload,
+      presentation: { blocks: [
+        { type: "buttons", buttons: [first, other] },
+        { type: "buttons", buttons: [second, other] },
+      ] },
+    });
+    expect(buttons.flat().map(button => button.text)).toEqual(["staging", "production", "Other…"]);
+  });
+
+  it("uses a menu for long labels without changing Gateway option indices", () => {
+    const payload = questionPayload({ optionValues: ["production", "staging"] });
+    const label = "Deploy to the staging environment before the production rollout";
+    payload.presentation.blocks[1]!.buttons![0]!.label = label;
+    expect(resolveMattermostPresentation(payload).buttons).toMatchObject([[{
+      type: "select", options: [
+        { text: label, value: "v1", context: { question_id: QUESTION_ID, option_index: 1 } },
+        { text: "production", value: "v0", context: { question_id: QUESTION_ID, option_index: 0 } },
+      ],
+    }]]);
   });
 
   it("emits no question button without the Gateway option list", () => {

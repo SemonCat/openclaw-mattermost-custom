@@ -70,11 +70,10 @@ import { registerMattermostQuestionDelivery } from "./question-finalization.js";
 import { MATTERMOST_V12_TEXT_LIMIT, resolveMattermostTextLimit } from "./text-limits.js";
 import { createMattermostQuestionRpc } from "./question-rpc.js";
 import {
-  buildMattermostQuestionFormButton,
+  buildPendingQuestionControls,
   canResolveMattermostQuestionAnswers,
   readMattermostQuestion,
 } from "./question-dialog.js";
-import { renderQuestionElements } from "./form-schema.js";
 import { mattermostWorkDetailsProps } from "./work-details.js";
 
 type MattermostSendOpts = Pick<
@@ -97,7 +96,7 @@ type MattermostSendOpts = Pick<
   props?: Record<string, unknown>;
   workDetails?: boolean;
   buttons?: Array<unknown>;
-  /** Gateway question bound to this prompt; used only to retire its visible controls. */
+  /** Gateway question bound to this prompt and its interactive controls. */
   questionId?: string;
   attachmentText?: string;
   forkRecap?: unknown;
@@ -594,18 +593,22 @@ export async function sendMessageMattermost(
   client.assertRequestCurrent?.();
   let props = opts.props;
   let buttons = opts.buttons;
-  if (!props && !buttons?.length && opts.questionId && canResolveMattermostQuestionAnswers() &&
-    resolveMattermostTextLimit({ baseUrl: client.baseUrl }) === MATTERMOST_V12_TEXT_LIMIT) {
-    try {
-      const question = await readMattermostQuestion(createMattermostQuestionRpc(() => cfg), opts.questionId);
-      if (question.status === "pending" &&
-        (question.questions.length > 1 || question.questions.some((q) => q.multiSelect))) {
-        renderQuestionElements(question.questions);
-        buttons = [[buildMattermostQuestionFormButton(question.id)]];
+  if (!props && opts.questionId) {
+    const supportsForms = canResolveMattermostQuestionAnswers() &&
+      resolveMattermostTextLimit({ baseUrl: client.baseUrl }) === MATTERMOST_V12_TEXT_LIMIT;
+    if (!supportsForms && buttons?.length) {
+      buttons = buttons.flat().filter(button => {
+        const context = (button as { context?: Record<string, unknown> })?.context;
+        return context?.other_only !== true || context.question_id !== opts.questionId;
+      });
+    } else if (supportsForms && !buttons?.length) {
+      try {
+        const question = await readMattermostQuestion(createMattermostQuestionRpc(() => cfg), opts.questionId);
+        buttons = buildPendingQuestionControls(question);
+      } catch {
+        // Preserve the host's text/Web UI fallback when native form preparation is unavailable.
+        logger.warn("mattermost question form: native prompt preparation unavailable");
       }
-    } catch {
-      // Preserve the host's text/Web UI fallback when native form preparation is unavailable.
-      logger.warn("mattermost question form: native prompt preparation unavailable");
     }
   }
   let legacyButtonFallbackProps: Record<string, unknown> | undefined;

@@ -1243,6 +1243,7 @@ export const mattermostPlugin: ChannelPlugin<ResolvedMattermostAccount> = create
       nativeCommands: true,
     },
     agentPrompt: {
+      questionInputMode: "buttons",
       customInlineButtonHint: true,
       inboundFormattingHints: () => ({
         text_markup: "markdown",
@@ -1260,7 +1261,7 @@ export const mattermostPlugin: ChannelPlugin<ResolvedMattermostAccount> = create
           '- Inline buttons: `send` or `edit` with `presentation={"blocks":[{"type":"buttons","buttons":[{"label":"Yes","action":{"type":"callback","value":"yes"},"style":"primary"}]}]}`. Callback values reach the agent as data, including slash-prefixed values; typed command actions remain text.',
           "Use the message tool's presentation blocks for buttons and single-select menus (1-25 distinct options). Use ask_user for questions so the original pending question is resolved by the user's choice.",
           "Protected credential requests use the host's secret-entry flow and native password dialog. Never request secrets as ordinary messages or generic form values.",
-          "On Mattermost 12+, ask_user multiSelect and multiple questions open a dialog via Fill form, preserving Other answers. Use mattermost_form for multiple choices or row/column matrices. Its tool result contains structured answers. Fill form opens on mobile and web with multi-select menus and one menu per matrix row. Forms are for ordinary, non-secret choices.",
+          "On Mattermost 12+, ask_user offers Other for custom answers and uses a dropdown for long choices. ask_user multiSelect and multiple questions open a dialog via Fill form, preserving Other answers. Use mattermost_form for multiple choices or row/column matrices. Its tool result contains structured answers. Fill form opens on mobile and web with multi-select menus and one menu per matrix row. Forms are for ordinary, non-secret choices.",
         ];
       },
     },

@@ -195,6 +195,16 @@ protected secret-entry flow.
 
 ### Native choice forms
 
+Short single-choice questions show buttons. If a label exceeds 32 Unicode
+code points, the plugin uses a dropdown when the choices fit Mattermost's
+menu limits. Option indices always refer to the original Gateway question.
+
+With Mattermost 12+ and the hosted `resolveAnswers` runtime, **Other…** opens
+a text field when the question allows a custom answer. A single free-text
+question from the host shows **Enter answer**. The standard `ask_user` tool
+accepts 2–4 options per question. For larger lists supplied by the host,
+5–25 options fit a dropdown and up to 50 can use the dialog.
+
 On a verified Mattermost 12+ server with the hosted `resolveAnswers` runtime,
 ordinary `ask_user` prompts with multiple questions or `multiSelect: true`
 receive one **Fill form** button. It opens the

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { questionGatewayRuntime } from "openclaw/plugin-sdk/question-gateway-runtime";
 import { z } from "zod";
+import { questionMenu, questionOtherButton } from "../normalize.js";
 import { parseMattermostApiStatus, type MattermostClient, type MattermostPost } from "./client.js";
 import {
   formQuestions,
@@ -42,6 +43,7 @@ const bindingSchema = z.object({
   expiresAtMs: z.number().safe().positive(),
   digest: z.string().regex(/^[a-f0-9]{64}$/u),
   layout: z.enum(["compatible", "native"]).optional(),
+  otherOnly: z.literal(true).optional(),
   token: z.string(),
 }).strict();
 
@@ -86,6 +88,22 @@ export function buildMattermostQuestionFormButton(
   };
 }
 
+/** Only used when the host supplied no inline controls. */
+export function buildPendingQuestionControls(question: MattermostQuestionRecord) {
+  if (question.status !== "pending" || question.expiresAtMs <= Date.now()) return undefined;
+  const single = question.questions.length === 1 ? question.questions[0] : undefined;
+  if (single && !single.multiSelect) {
+    const count = single.options.length;
+    if (count === 0) return [[{ ...buildMattermostQuestionFormButton(question.id), text: "Enter answer" }]];
+    // Only 2–4 choices carry SDK indices. Do not recreate suppressed buttons.
+    if (count >= 2 && count <= 4) return undefined;
+    const menu = questionMenu(question.id, single.options.map(({ label }, index) => ({ label, index })));
+    if (menu) return [[menu, ...(single.isOther ? [questionOtherButton(question.id)] : [])]];
+  }
+  renderQuestionElements(question.questions);
+  return [[buildMattermostQuestionFormButton(question.id)]];
+}
+
 function readFormContext(context: Record<string, unknown>) {
   if (context.oc_question_form !== 1 || !questionIdSchema.safeParse(context.question_id).success) {
     throw new Error("Invalid form control");
@@ -94,6 +112,7 @@ function readFormContext(context: Record<string, unknown>) {
     questionId: context.question_id as string,
     form: context.form === undefined ? undefined : MattermostFormSchema.parse(context.form),
     requesterId: context.requester_id,
+    otherOnly: context.other_only === true,
   };
 }
 
@@ -158,7 +177,7 @@ export function createMattermostQuestionDialogController(params: {
   };
   const validateForm = (
     question: MattermostQuestionRecord,
-    { form, requesterId }: ReturnType<typeof currentControl>,
+    { form, requesterId, otherOnly }: ReturnType<typeof currentControl>,
     userId: string,
   ) => {
     if (form && requesterId !== userId) throw new Error("Form access denied");
@@ -166,7 +185,14 @@ export function createMattermostQuestionDialogController(params: {
       JSON.stringify(question.questions.map(normalizeQuestion))) {
       throw new Error("The form no longer matches the question");
     }
-    renderQuestionElements(question.questions, form);
+    if (otherOnly) {
+      const [q] = question.questions;
+      if (form || question.questions.length !== 1 || !q?.isOther || q.multiSelect || !q.options.length) {
+        throw new Error("Custom input is unavailable for this question");
+      }
+      return [{ ...q, options: [], isOther: false, allowEmpty: false }];
+    }
+    return question.questions;
   };
   return {
     async handleInteraction(input: {
@@ -192,7 +218,7 @@ export function createMattermostQuestionDialogController(params: {
         const control = currentControl(post, params.accountId, questionId, layout === "native" ? WEB_ACTION : ACTION);
         const { form } = control;
         stage = "schema";
-        validateForm(question, control, payload.user_id);
+        const fields = validateForm(question, control, payload.user_id);
         if (!form && !canResolveMattermostQuestionAnswers()) {
           return { ephemeral_text: FORM_FALLBACK };
         }
@@ -203,6 +229,7 @@ export function createMattermostQuestionDialogController(params: {
           version: 1, questionId, userId: payload.user_id, channelId: payload.channel_id,
           postId: post.id, sessionKey, expiresAtMs: question.expiresAtMs,
           digest: schemaDigest(question, form), layout,
+          ...(control.otherOnly ? { otherOnly: true } : {}),
         };
         const state = Buffer.from(JSON.stringify({
           ...unsigned,
@@ -221,9 +248,10 @@ export function createMattermostQuestionDialogController(params: {
               title: truncateDialogLabel(form?.title ?? "OpenClaw questions", 80),
               introduction_text: [
                 ...question.questions.map((q) => q.question),
-                ...(layout === "compatible" ? ["Multi-select: tap a field to choose several options. Matrices show one field per row."] : []),
+                ...(layout === "compatible" && fields.some(q => q.multiSelect)
+                  ? ["Multi-select: tap a field to choose several options. Matrices show one field per row."] : []),
               ].join("\n\n"),
-              elements: renderQuestionElements(question.questions, form, layout),
+              elements: renderQuestionElements(fields, form, layout),
               submit_label: "Submit", notify_on_cancel: false, state,
             },
           }),
@@ -257,14 +285,15 @@ export function createMattermostQuestionDialogController(params: {
         const control = currentControl(post, params.accountId, state.questionId,
           state.layout === "native" ? WEB_ACTION : ACTION);
         const { form } = control;
-        validateForm(question, control, payload.user_id);
+        if (control.otherOnly !== (state.otherOnly === true)) throw new Error("Form mode changed");
+        const fields = validateForm(question, control, payload.user_id);
         if (schemaDigest(question, form) !== state.digest) throw new Error("Form changed");
         if (payload.cancelled) return { statusCode: 200, body: {} };
         const layout = state.layout ?? "native";
-        field = String(renderQuestionElements(question.questions, form, layout)[0]!.name);
+        field = String(renderQuestionElements(fields, form, layout)[0]!.name);
         let answers: Record<string, string[]>;
         try {
-          answers = parseQuestionSubmission(question.questions, payload.submission, form, layout);
+          answers = parseQuestionSubmission(fields, payload.submission, form, layout);
         } catch {
           return { statusCode: 200, body: { errors: { [field]: "Check your selections and answer every required question." } } };
         }

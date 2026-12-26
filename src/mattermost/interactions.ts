@@ -474,6 +474,7 @@ export function buildButtonProps(params: {
     kind: "question_form_control_v1",
     question_id: formButton.context.question_id,
     channel_id: params.channelId,
+    ...(formButton.context.other_only === true ? { other_only: true } : {}),
     ...(formButton.context.form === undefined ? {} : { form: formButton.context.form }),
     ...(formButton.context.requester_id === undefined ? {} : { requester_id: formButton.context.requester_id }),
   } : undefined;
@@ -510,9 +511,26 @@ export function buildButtonProps(params: {
     };
   }
 
+  // REST can strip integrations. Preserve question indices in a separately
+  // signed record, never the private token accepted by the callback endpoint.
+  const actions = withMattermostActionIds(buttons);
+  const questionMenus = actions.flatMap(button => {
+    if (button.type !== "select" || !button.options?.every(o => o.context?.oc_question === true)) {
+      return [];
+    }
+    const binding = {
+      kind: "question_menu_v1",
+      context: { ...button.context, action_id: button.id },
+    };
+    return [{ ...binding, signature: generateInteractionToken(binding, params.accountId) }];
+  });
+  const controlProps = {
+    ...formProps,
+    ...(questionMenus.length ? { openclaw_question_menus: questionMenus } : {}),
+  };
   if (params.format === "blocks") {
     const mmBlocksActions: Record<string, unknown> = {};
-    const controls = withMattermostActionIds(buttons).map((button) => {
+    const controls = actions.map((button) => {
       const actionId = button.id;
       const context = { ...button.context, action_id: actionId };
       mmBlocksActions[actionId] = {
@@ -532,7 +550,7 @@ export function buildButtonProps(params: {
       };
     });
     return {
-      ...formProps,
+      ...controlProps,
       mm_blocks: [
         ...(params.text ? [{ type: "text", text: params.text }] : []),
         {
@@ -547,11 +565,11 @@ export function buildButtonProps(params: {
   }
 
   return {
-    ...formProps,
+    ...controlProps,
     attachments: buildButtonAttachments({
       callbackUrl: params.callbackUrl,
       accountId: params.accountId,
-      buttons,
+      buttons: actions,
       text: params.text,
     }),
   };
@@ -597,21 +615,31 @@ export function findMattermostBlockControl(blocks: unknown, actionId: string): R
   return null;
 }
 
-function readSelectControl(post: MattermostPost, actionId: string): {
+function readSelectControl(post: MattermostPost, actionId: string, accountId: string): {
   options: unknown; context: Record<string, unknown>;
 } | null {
+  const menus = post.props?.openclaw_question_menus;
+  const readBinding = () => {
+    if (!Array.isArray(menus)) return undefined;
+    const menu = menus.find(entry => entry?.context?.action_id === actionId);
+    if (menu?.kind !== "question_menu_v1" || typeof menu.signature !== "string") return undefined;
+    const { kind, context, signature } = menu;
+    if (!verifyInteractionToken({ kind, context }, signature, accountId)) return undefined;
+    return { ...context, _token: generateInteractionToken(context, accountId) };
+  };
   const attachments = post.props?.attachments;
   if (Array.isArray(attachments)) {
     for (const attachment of attachments) {
       const action = attachment?.actions?.find((item: { id?: string }) => item?.id === actionId);
-      if (action?.type === "select" && action.integration?.context) {
-        return { options: action.options, context: action.integration.context };
+      if (action?.type === "select") {
+        const context = action.integration?.context ?? readBinding();
+        return context ? { options: action.options, context } : null;
       }
     }
   }
   const block = findMattermostBlockControl(post.props?.mm_blocks, actionId);
   const actions = post.props?.mm_blocks_actions as Record<string, { context?: Record<string, unknown> }> | undefined;
-  const context = actions?.[actionId]?.context;
+  const context = actions?.[actionId]?.context ?? readBinding();
   return block?.type === "static_select" && context ? { options: block.options, context } : null;
 }
 
@@ -642,7 +670,7 @@ function resolveSelectChoice(params: {
   const { post, payload, actionId, selected } = params;
   if (post.id !== payload.post_id || post.channel_id !== payload.channel_id || post.user_id !== params.botUserId ||
     post.delete_at || !payload.user_id?.trim() || typeof selected !== "string" || !selected || selected.length > 200 || /[\x00-\x1f\x7f]/.test(selected)) return null;
-  const control = readSelectControl(post, actionId);
+  const control = readSelectControl(post, actionId, params.accountId);
   if (!control) return null;
   const { _token, ...staticContext } = control.context;
   if (staticContext.oc_select !== true || staticContext.action_id !== actionId ||

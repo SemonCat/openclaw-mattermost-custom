@@ -161,7 +161,7 @@ export async function editMattermostMessageAction(
     });
     // An explicit presentation replaces controls; text-only edits retain them.
     const props = { ...post.props };
-    for (const key of ["attachments", "mm_blocks", "mm_blocks_actions", "openclaw_question_form"]) {
+    for (const key of ["attachments", "mm_blocks", "mm_blocks_actions", "openclaw_question_form", "openclaw_question_menus"]) {
       delete props[key];
     }
     const configuredBlocks = account.config.interactions?.blocks;
