@@ -502,27 +502,33 @@ normal notification.
 
 For multiple files, pass `mediaUrls` or `attachments` entries with supported
 media/path fields. Ordinary inbound replies use the same sender. The sender
-balances collections across the fewest posts needed, with up to ten files per
-post and the original file order. Twelve files produce two posts of six in the
-same destination or thread. Each group uploads before its post is created, with
-a combined byte budget of the smaller of the effective media limit and 20 MiB
-(20 MiB when no explicit limit exists). Single-file sends keep the SDK limit and
-remote URL fallback. Local-root, SSRF, cancellation, and current sender checks
-apply between awaited operations.
+balances collections into groups of at most ten files in input order. Twelve
+small files produce two posts of six in the same destination or thread. Each
+group splits again when the next file would take the post above 20 MiB or the
+effective media limit, whichever is smaller. A file over 20 MiB can travel
+alone if the single-file policy allows it. The SDK applies its per-file limit,
+local-root and network checks to every read. Single-file sends retain their
+existing remote URL fallback.
 
 The first post carries its attachments, the first permitted Markdown text chunk,
 and supported presentation controls. Further attachment posts carry files only.
 Caption overflow follows as text-only posts using the effective server/account
-limit and configured streaming chunk mode. If a later group fails, delivery
-stops and reports the failure with the identities of the posts already accepted.
+limit and configured streaming chunk mode. A failed read or upload in a
+collection skips that attachment. The sender delivers the caption and remaining
+files, then reports partial failure with the accepted post IDs. A failed reply
+block also marks the task card failed even when there is no final reply.
+Cancellation, loss of sending authority or a failed post creation stops
+delivery and preserves receipts for posts already accepted.
 An accepted create with an unreadable/missing identity stops delivery without a
 blind create retry.
 Failed preparation can leave uploaded, unattached files: the verified provider
 file API has no standalone delete route, so cleanup remains server-managed.
 No cleanup REST endpoint or plugin capability was added.
 
-Signed delivery markers describe the actual post count when a single durable
-intent expands into attachment batches or caption overflow. For an already counted multi-payload
+For signed delivery markers, the sender uploads all files before the first
+post and retains their IDs to calculate the exact post count including caption
+overflow. Other sends upload one count-balanced group at a time.
+For an already counted multi-payload
 intent that expands locally, markers are omitted rather than signing an
 incorrect batch count. Media unknown-send reconciliation remains unsupported;
 accepted receipts and accepted-without-ID failures keep their existing meaning.

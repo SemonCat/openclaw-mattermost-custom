@@ -528,6 +528,55 @@ describe("Mattermost attachment collections", () => {
     });
   });
 
+  it("delivers the wallpaper preview and package as two posts on the inbound reply path", async () => {
+    await fixture({ count: 3, byteLimit: 1024 ** 3 }, async (f) => {
+      const sizes = [560216, 4724664, 20564099];
+      for (const [index, size] of sizes.entries()) {
+        await writeFile(f.files[index]!, Buffer.alloc(size, 97));
+      }
+      const result = await deliverMattermostReplyPayload({
+        cfg: f.cfg,
+        core: {
+          channel: { text: { convertMarkdownTables: (s: string) => s, resolveChunkMode: () => "length" } },
+        } as unknown as PluginRuntime,
+        payload: { text: "Arrow", mediaUrls: f.files },
+        channelId, accountId: "default", agentId: "main", replyToId: rootId,
+        textLimit: 4096, tableMode: "off", sendMessage: sendMessageMattermost,
+      });
+      expect(result.messageIds).toEqual(["post-1", "post-2"]);
+      const posts = f.requests.filter(r => r.path === "/api/v4/posts").map(r => JSON.parse(r.body));
+      expect(posts).toMatchObject([
+        { message: "Arrow", root_id: rootId, file_ids: [fileId(1), fileId(2)] },
+        { message: "", root_id: rootId, file_ids: [fileId(3)] },
+      ]);
+    });
+  });
+
+  it("isolates a file larger than the group budget within the configured single-file limit", async () => {
+    await fixture({ count: 3, byteLimit: 32 * 1024 ** 2 }, async (f) => {
+      await writeFile(f.files[1]!, Buffer.alloc(20 * 1024 ** 2 + 1, 97));
+      await prepareAndSend(f);
+      const posts = f.requests.filter(r => r.path.includes("/posts")).map(r => JSON.parse(r.body));
+      expect(posts.map(post => post.file_ids)).toEqual([[fileId(1)], [fileId(2)], [fileId(3)]]);
+      expect(posts.map(post => post.props.openclaw_delivery.part_count)).toEqual([3, 3, 3]);
+    });
+  });
+
+  it("continues past an upload failure and reports accepted posts without reposting the caption", async () => {
+    await fixture({ count: 3, uploadFailure: 2, byteLimit: 8 }, async (f) => {
+      const error = await prepareAndSend(f).catch((err: unknown) => err);
+      expect(error).toMatchObject({
+        sentBeforeError: true,
+        deliveryResult: { messageIds: ["post-1", "post-2"], visibleReplySent: true, content: "caption" },
+      });
+      const posts = f.requests.filter(r => r.path.includes("/posts")).map(r => JSON.parse(r.body));
+      expect(posts).toMatchObject([
+        { message: "caption", file_ids: [fileId(1)], root_id: rootId },
+        { message: "", file_ids: [fileId(3)], root_id: rootId },
+      ]);
+    });
+  });
+
   it.each(["host payload", "inbound reply", "message action"])(
     "delivers twelve attachments in two ordered posts through the %s path",
     async (seam) => {
@@ -556,10 +605,11 @@ describe("Mattermost attachment collections", () => {
         expect(uploads.map((r) => r.body.match(/filename="([^"]+)"/)?.[1]))
           .toEqual(f.files.map((file) => path.basename(file)));
         const postPath = seam === "message action" ? "/api/v4/posts?silent=true" : "/api/v4/posts";
-        expect(f.requests.map((r) => r.path)).toEqual([
-          ...Array(6).fill("/api/v4/files"), postPath,
-          ...Array(6).fill("/api/v4/files"), postPath,
-        ]);
+        // Signed intents need the exact byte-split post count before creating post 1.
+        const expectedPaths = seam === "inbound reply"
+          ? [...Array(6).fill("/api/v4/files"), postPath, ...Array(6).fill("/api/v4/files"), postPath]
+          : [...Array(12).fill("/api/v4/files"), postPath, postPath];
+        expect(f.requests.map((r) => r.path)).toEqual(expectedPaths);
         const posts = f.requests.filter((r) => r.path === postPath).map((r) => JSON.parse(r.body));
         expect(posts.map(({ message, root_id, file_ids }) => ({ message, root_id, file_ids }))).toEqual([
           { message: "caption", root_id: rootId, file_ids: Array.from({ length: 6 }, (_, i) => fileId(i + 1)) },
@@ -576,14 +626,13 @@ describe("Mattermost attachment collections", () => {
     },
   );
 
-  it.each(["upload", "byte limit", "post rejection", "missing id", "cancelled"] as const)(
+  it.each(["post rejection", "missing id", "cancelled"] as const)(
     "reports the accepted prefix and stops attachment delivery on %s",
     async (failure) => {
       const controller = new AbortController();
       await fixture({
         count: 21,
         byteLimit: 42,
-        uploadFailure: failure === "upload" ? 9 : undefined,
         postFailure: failure === "post rejection" ? 2 : undefined,
         missingId: failure === "missing id" ? 2 : undefined,
         afterPost: (count) => {
@@ -592,7 +641,6 @@ describe("Mattermost attachment collections", () => {
           }
         },
       }, async (f) => {
-        if (failure === "byte limit") await writeFile(f.files[8], "x".repeat(40));
         const delivered = vi.fn();
         const dispatch = vi.fn();
         const error = await mattermostPlugin.message!.send!.payload!({
@@ -609,7 +657,7 @@ describe("Mattermost attachment collections", () => {
         expect(delivered.mock.calls.map(([entry]) => entry.messageId)).toEqual(["post-1"]);
         const lastCreateAttempt = failure === "post rejection" || failure === "missing id";
         expect(dispatch).toHaveBeenCalledTimes(lastCreateAttempt ? 2 : 1);
-        const remainingUploads = lastCreateAttempt ? 7 : failure === "upload" ? 2 : failure === "byte limit" ? 1 : 0;
+        const remainingUploads = lastCreateAttempt ? 7 : 0;
         expect(f.requests.map((r) => r.path)).toEqual([
           ...Array(7).fill("/api/v4/files"), "/api/v4/posts",
           ...Array(remainingUploads).fill("/api/v4/files"),
@@ -642,19 +690,58 @@ describe("Mattermost attachment collections", () => {
     });
   });
 
-  it.each(["upload", "aggregate", "local-root", "ssrf"])("does not create a visible partial post after %s failure", async (failure) => {
-    await fixture({
-      uploadFailure: failure === "upload" ? 2 : undefined,
-      byteLimit: failure === "aggregate" ? 8 : undefined,
-    }, async (f) => {
+  it("signs the actual count after splitting a later batch by bytes", async () => {
+    await fixture({ count: 21, byteLimit: 42 }, async (f) => {
+      await writeFile(f.files[8]!, "x".repeat(40));
+      await prepareAndSend(f);
+      const posts = f.requests.filter(r => r.path.includes("/posts")).map(r => JSON.parse(r.body));
+      expect(posts.map(post => post.file_ids.length)).toEqual([7, 1, 1, 5, 7]);
+      expect(posts.flatMap(post => post.file_ids)).toEqual(f.files.map((_, i) => fileId(i + 1)));
+      expect(posts.map(post => post.props.openclaw_delivery.part_count)).toEqual([5, 5, 5, 5, 5]);
+    });
+  });
+
+  it("reports every accepted batch when a later upload fails", async () => {
+    await fixture({ count: 21, uploadFailure: 9 }, async (f) => {
+      const delivered = vi.fn();
+      const error = await mattermostPlugin.message!.send!.payload!({
+        cfg: f.cfg, to: `channel:${channelId}`, text: "caption",
+        payload: { text: "caption", mediaUrls: f.files },
+        mediaLocalRoots: [f.directory], threadId: rootId, onDeliveryResult: delivered,
+      }).catch((cause: unknown) => cause);
+      const ids = ["post-1", "post-2", "post-3"];
+      expect(error).toMatchObject({
+        deliveryResult: { visibleReplySent: true, messageIds: ids, content: "caption" },
+      });
+      expect(delivered.mock.calls.map(([entry]) => entry.messageId)).toEqual(ids);
+      const posts = f.requests.filter(r => r.path.includes("/posts")).map(r => JSON.parse(r.body));
+      expect(posts.flatMap(post => post.file_ids)).toEqual(
+        f.files.map((_, i) => fileId(i + 1)).filter(id => id !== fileId(9)),
+      );
+    });
+  });
+
+  it.each(["upload", "local-root", "ssrf"])("delivers only the allowed file after %s failure", async (failure) => {
+    await fixture({ uploadFailure: failure === "upload" ? 2 : undefined }, async (f) => {
       if (failure === "local-root") f.files[1] = path.join(os.tmpdir(), "outside-authorized-roots.txt");
       if (failure === "ssrf") f.files[1] = "http://127.0.0.1:9/blocked.txt";
       const error = await prepareAndSend(f).catch((e: unknown) => e);
-      expect(error).toBeInstanceOf(Error);
-      expect(isChannelPartialDeliveryError(error)).toBe(false);
-      expect(f.requests.every((r) => r.path === "/api/v4/files")).toBe(true);
-      expect(f.requests).toHaveLength(failure === "upload" ? 2 : 1);
-      expect(f.requests.some((r) => r.method === "DELETE")).toBe(false);
+      expect(isChannelPartialDeliveryError(error)).toBe(true);
+      expect(f.requests.map(r => r.path)).toEqual([
+        ...Array(failure === "upload" ? 2 : 1).fill("/api/v4/files"), "/api/v4/posts?silent=true",
+      ]);
+      expect(JSON.parse(f.requests.at(-1)!.body)).toMatchObject({
+        message: "caption", file_ids: [fileId(1)], root_id: rootId,
+      });
+    });
+  });
+
+  it("preserves the caption alone if all attachments exceed the single-file limit", async () => {
+    await fixture({ byteLimit: 4 }, async (f) => {
+      const error = await prepareAndSend(f).catch((e: unknown) => e);
+      expect(error).toMatchObject({ deliveryResult: { messageIds: ["post-1"], content: "caption" } });
+      expect(f.requests.map(r => r.path)).toEqual(["/api/v4/posts?silent=true"]);
+      expect(JSON.parse(f.requests[0]!.body)).not.toHaveProperty("file_ids");
     });
   });
 
@@ -687,7 +774,12 @@ describe("Mattermost attachment collections", () => {
                 tableMode: "off", sendMessage: sendMessageMattermost,
               });
         await expect(delivery).rejects.toThrow(`Blocked hostname (configured blocklist): ${hostname}`);
-        expect(f.requests).toEqual([]);
+        if (seam === "single media") {
+          expect(f.requests).toEqual([]);
+        } else {
+          expect(f.requests.map(r => r.path)).toEqual(["/api/v4/files", "/api/v4/posts"]);
+          expect(JSON.parse(f.requests[1]!.body)).toMatchObject({ message: "caption", file_ids: [fileId(1)] });
+        }
       });
     },
   );

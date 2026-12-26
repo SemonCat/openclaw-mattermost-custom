@@ -646,35 +646,35 @@ export async function sendMessageMattermost(
   let message = normalizeOptionalString(stripMattermostLocalFileLinks(text)) ?? "";
   let uploadError: Error | undefined;
   const grouped = mediaUrls.length > 1;
-  // Bound each post's group as well as each SDK media read. Single-file sends
-  // retain their existing SDK default/explicit limit and URL fallback.
-  const batchMaxBytes = grouped
-    ? Math.min(mediaMaxBytes ?? MATTERMOST_GROUPED_MEDIA_MAX_BYTES, MATTERMOST_GROUPED_MEDIA_MAX_BYTES)
-    : mediaMaxBytes;
+  const batchMaxBytes = Math.min(
+    mediaMaxBytes ?? MATTERMOST_GROUPED_MEDIA_MAX_BYTES,
+    MATTERMOST_GROUPED_MEDIA_MAX_BYTES,
+  );
+  const failedAttachments: number[] = [];
+  let attachmentIndex = 0;
   const configuredMediaAccess = resolveOutboundMediaAccessForConfig(cfg);
   const blockedHostnames = opts.mediaAccess?.blockedHostnames;
   const mediaAccess = blockedHostnames?.length
     ? { blockedHostnames: [...(configuredMediaAccess?.blockedHostnames ?? []), ...blockedHostnames] }
     : configuredMediaAccess;
-  const uploadAttachments = async (urls: readonly string[]): Promise<string[]> => {
-    const fileIds: string[] = [];
-    let remainingBytes = batchMaxBytes;
+  const uploadAttachments = async (urls: readonly string[]): Promise<string[][]> => {
+    const groups: string[][] = [];
+    let groupBytes = 0;
     for (const mediaUrl of urls) {
+      attachmentIndex++;
+      client.assertRequestCurrent?.();
       try {
-        client.assertRequestCurrent?.();
-        if (remainingBytes !== undefined && remainingBytes <= 0) {
-          throw new Error("Mattermost attachment aggregate byte limit exceeded");
-        }
         const media = await loadOutboundMediaFromUrl(mediaUrl, {
-          maxBytes: remainingBytes,
+          // A file that does not fit the current post may fit the next one.
+          maxBytes: mediaMaxBytes,
           mediaAccess,
           mediaLocalRoots: opts.mediaLocalRoots,
           mediaReadFile: opts.mediaReadFile,
           workspaceDir: opts.workspaceDir,
         });
         client.assertRequestCurrent?.();
-        if (remainingBytes !== undefined && media.buffer.length > remainingBytes) {
-          throw new Error("Mattermost attachment aggregate byte limit exceeded");
+        if (mediaMaxBytes !== undefined && media.buffer.length > mediaMaxBytes) {
+          throw new Error("Mattermost attachment byte limit exceeded");
         }
         const fileInfo = await uploadMattermostFile(client, {
           channelId,
@@ -684,12 +684,20 @@ export async function sendMessageMattermost(
           signal: opts.signal,
         });
         client.assertRequestCurrent?.();
-        fileIds.push(fileInfo.id);
-        if (remainingBytes !== undefined) remainingBytes -= media.buffer.length;
+        if (!groups.length || groupBytes + media.buffer.length > batchMaxBytes) {
+          groups.push([]);
+          groupBytes = 0;
+        }
+        groups[groups.length - 1]!.push(fileInfo.id);
+        groupBytes += media.buffer.length;
       } catch (err) {
         client.assertRequestCurrent?.();
         uploadError = err instanceof Error ? err : new Error(String(err));
-        if (grouped || opts.requireMediaUpload || mediaMaxBytes !== undefined) {
+        if (grouped) {
+          failedAttachments.push(attachmentIndex);
+          continue;
+        }
+        if (opts.requireMediaUpload || mediaMaxBytes !== undefined) {
           throw new Error(`Mattermost media upload failed: ${uploadError.message}`, {
             cause: err,
           });
@@ -702,11 +710,17 @@ export async function sendMessageMattermost(
         message = normalizeMessage(message, isHttpUrl(mediaUrl) ? mediaUrl : "");
       }
     }
-    return fileIds;
+    return groups;
   };
-  const [firstBatch, ...remainingBatches] = batchMattermostAttachments(mediaUrls);
-  // The first upload can discover the effective Mattermost text limit.
-  const firstFileIds = firstBatch?.length ? await uploadAttachments(firstBatch) : [];
+  // Only signed deliveries need the exact post count before the first create.
+  // Keep uploaded IDs, never buffers, across count-balanced batches.
+  const batches = batchMattermostAttachments(mediaUrls).values();
+  const ready: string[][] = [];
+  for (const batch of batches) {
+    ready.push(...await uploadAttachments(batch));
+    if (ready.length && !opts.deliveryQueueId) break;
+  }
+  const firstFileIds = ready[0];
 
   if (message) {
     const tableMode = resolveMarkdownTableMode({
@@ -717,7 +731,7 @@ export async function sendMessageMattermost(
     message = renderMattermostMarkdown(message, tableMode);
   }
 
-  if (!message && firstFileIds.length === 0) {
+  if (!message && !firstFileIds) {
     if (uploadError) {
       throw new Error(`Mattermost media upload failed: ${uploadError.message}`, {
         cause: uploadError,
@@ -736,16 +750,26 @@ export async function sendMessageMattermost(
         resolveChunkMode(cfg, "mattermost", accountId),
       )
     : [message];
-  const parts: Array<{ text: string; attachments?: readonly string[] }> = [
-    { text: chunks[0] ?? "" },
-    ...remainingBatches.map((attachments) => ({ text: "", attachments })),
-    ...chunks.slice(1).map((text) => ({ text })),
-  ];
+  async function* postParts() {
+    yield { text: chunks[0] ?? "", fileIds: firstFileIds };
+    for (const fileIds of ready.slice(1)) {
+      yield { text: "", fileIds };
+    }
+    for (const batch of batches) {
+      for (const fileIds of await uploadAttachments(batch)) {
+        yield { text: "", fileIds };
+      }
+    }
+    for (const text of chunks.slice(1)) {
+      yield { text, fileIds: undefined };
+    }
+  }
+  const markedPartCount = Math.max(1, ready.length) + Math.max(0, chunks.length - 1);
   const results: MattermostSendResult[] = [];
   // A host-counted multi-payload batch cannot safely be renumbered locally.
   // Media reconciliation is unsupported; omit markers for that nested fanout
   // rather than sign a false total. A single intent can describe all its parts.
-  const canMark = parts.length === 1 ||
+  const canMark = markedPartCount === 1 ||
     ((opts.deliveryPartIndex ?? 0) === 0 && (opts.deliveryPartCount ?? 1) === 1);
   const kind = resolveMattermostReceiptKind({ fileIds: firstFileIds, buttons, props });
   const delivery = () => createAcceptedChannelDeliveryResult({
@@ -755,11 +779,9 @@ export async function sendMessageMattermost(
     content: results.map((result) => result.content).filter(Boolean).join("\n"),
   });
   try {
-    for (const [index, { text: chunk, attachments }] of parts.entries()) {
+    for await (const { text: chunk, fileIds } of postParts()) {
+      const index = results.length;
       client.assertRequestCurrent?.();
-      const fileIds = index === 0
-        ? firstFileIds
-        : attachments ? await uploadAttachments(attachments) : undefined;
       if (opts.forkRecap !== undefined) {
         const { verifyMattermostForkRecap } = await import("./conversation-fork.js");
         await verifyMattermostForkRecap({
@@ -776,8 +798,8 @@ export async function sendMessageMattermost(
         queueId: canMark ? opts.deliveryQueueId : undefined,
         channelId,
         rootId: opts.replyToId,
-        deliveryPartIndex: parts.length > 1 ? index : opts.deliveryPartIndex,
-        deliveryPartCount: parts.length > 1 ? parts.length : opts.deliveryPartCount,
+        deliveryPartIndex: markedPartCount > 1 ? index : opts.deliveryPartIndex,
+        deliveryPartCount: markedPartCount > 1 ? markedPartCount : opts.deliveryPartCount,
       };
       const details = opts.workDetails ? mattermostWorkDetailsProps(chunk) : undefined;
       const partProps = withMattermostDeliveryMarker(
@@ -857,6 +879,13 @@ export async function sendMessageMattermost(
       ...(opts.replyToId ? { replyToId: opts.replyToId } : {}),
       content: [...results.map((result) => result.content), partial?.content].filter(Boolean).join("\n"),
     }));
+  }
+  if (failedAttachments.length) {
+    const error = new Error(
+      `Mattermost media upload failed for attachment(s) ${failedAttachments.join(", ")}: ${uploadError?.message}`,
+      { cause: uploadError },
+    );
+    throw createChannelPartialDeliveryError(error, delivery());
   }
   if (results.length === 1) return results[0]!;
   const accepted = delivery();

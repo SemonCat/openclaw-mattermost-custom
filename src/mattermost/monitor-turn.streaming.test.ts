@@ -2314,6 +2314,24 @@ describe("Mattermost monitor streaming boundaries", () => {
     }
   });
 
+  it.each([false, true])("fails a completed plan when the media block fails without a final reply (partial=%s)", async (partial) => {
+    const f = fixture("off");
+    const error = new Error("PRIVATE_UPLOAD_DETAIL");
+    normalSend.mockRejectedValueOnce(partial
+      ? createChannelPartialDeliveryError(error, { visibleReplySent: true, messageIds: ["accepted"] })
+      : error);
+    await f.run(async (params) => {
+      await params.replyOptions?.onPlanUpdate?.({
+        steps: [{ step: "Export", status: "completed" }],
+      });
+      params.dispatcher.sendBlockReply({ text: "Arrow", mediaUrls: ["preview.jpg", "package.tendies"] });
+      await params.dispatcher.waitForIdle();
+    });
+    expect(normalSend).toHaveBeenCalledTimes(1);
+    expect(f.posts.get("post-1")?.message).toContain("Task progress · Failed");
+    expect(f.posts.get("post-1")?.message).not.toContain("PRIVATE_UPLOAD_DETAIL");
+  });
+
   it("records a final reply delivery failure on the existing task card", async () => {
     const f = fixture("off");
     normalSend.mockRejectedValueOnce(new Error("PRIVATE_DELIVERY_DETAIL"));

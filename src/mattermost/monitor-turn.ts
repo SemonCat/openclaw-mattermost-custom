@@ -569,6 +569,7 @@ export async function dispatchMattermostInboundTurn(
     },
   };
   let anyReplyDelivered = false;
+  let blockReplyDeliveryError = false;
   let finalReplyDeliveryError = false;
   let queuedFollowupActive = false;
   let queuedFollowupDeliveryError = false;
@@ -581,6 +582,7 @@ export async function dispatchMattermostInboundTurn(
       return;
     }
     queuedFollowupActive = true;
+    blockReplyDeliveryError = false;
     finalReplyDeliveryError = false;
     queuedFollowupDeliveryError = false;
     anyReplyDelivered = false;
@@ -949,6 +951,9 @@ export async function dispatchMattermostInboundTurn(
       return result;
     },
     onError: (err, info) => {
+      if (info.kind === "block") {
+        blockReplyDeliveryError = true;
+      }
       if (info.kind === "final") {
         finalReplyDeliveryError = true;
         previewLifecycle.observeFailure();
@@ -985,13 +990,17 @@ export async function dispatchMattermostInboundTurn(
       ? (turnResult.dispatchResult as MattermostReplyDispatchResult)
       : undefined;
     const runOutcome = readAgentRunTerminalOutcome(dispatchResult);
-    const finalCounts = dispatchResult?.settledReceipt?.counts.final;
-    const failedFinalCount = finalCounts
-      ? finalCounts.failedBeforeSend + finalCounts.failedAfterSend
-      : dispatchResult?.failedCounts?.final;
-    const finalDeliveryFailed =
-      failedFinalCount === undefined ? finalReplyDeliveryError : failedFinalCount > 0;
-    const deliveryFailed = finalDeliveryFailed || queuedFollowupDeliveryError;
+    // A media block can be the only answer. Settled counts also account for
+    // successful fallback after an earlier delivery attempt failed.
+    const failedDelivery = (kind: "block" | "final", observed: boolean) => {
+      const counts = dispatchResult?.settledReceipt?.counts[kind];
+      const failed = counts
+        ? counts.failedBeforeSend + counts.failedAfterSend
+        : dispatchResult?.failedCounts?.[kind];
+      return failed === undefined ? observed : failed > 0;
+    };
+    const deliveryFailed = failedDelivery("block", blockReplyDeliveryError) ||
+      failedDelivery("final", finalReplyDeliveryError) || queuedFollowupDeliveryError;
     const presentationFailed = dispatchFailure !== undefined || deliveryFailed;
     // Silent progress is not an answer. Retire it even when no final was sent or
     // execution failed; an adopted draft belongs to the host continuation.
